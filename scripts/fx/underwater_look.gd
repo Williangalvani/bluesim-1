@@ -11,10 +11,10 @@ extends Node
 # setting bluesim/visuals/quality, else (auto) medium on the web and high on the desktop.
 #   low: the environment alone, its light dimmed and tinted by the camera's depth; 600 specks of marine snow
 #     (scripts/fx/marine_snow.gdshader)
-#   medium: + the water column pass (scripts/fx/water_column.gdshader), colour lost per pixel with distance and depth,
+#   medium: + soft bloom (the environment's glow, levels 4-6), the water column pass (scripts/fx/water_column.gdshader), colour lost per pixel with distance and depth,
 #     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone);
 #     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells; 1500 specks of snow
-#   high: 8x8 cells of shafts, 3000 specks
+#   high: 8x8 cells of shafts, 3000 specks, glow level 3 too
 
 const CameraWaterline = preload("res://scripts/camera_waterline.gd")
 const WATER_COLUMN_SHADER = preload("res://scripts/fx/water_column.gdshader")
@@ -90,12 +90,10 @@ func _ready():
 	if quality >= Quality.MEDIUM:
 		water_column = _screen_quad(WATER_COLUMN_SHADER, RenderingServer.MATERIAL_RENDER_PRIORITY_MIN)
 		camera.add_child(water_column)
-		# the compatibility renderer only draws into a float buffer, and tonemaps once at the end like Forward+, while
-		# glow is on; without it a pass that reads the screen would tonemap twice
-		if RenderingServer.get_current_rendering_method() == "gl_compatibility":
-			underwater_environment.glow_enabled = true
-			underwater_environment.glow_intensity = 0.01
-			underwater_environment.glow_hdr_threshold = 4.0
+		# a soft bloom round what is brighter than white: the sun in Snell's window, the window itself, the shafts, the
+		# lamps. The compatibility renderer also needs glow on to draw into a float buffer and tonemap once at the end
+		# like Forward+; without it a pass that reads the screen would tonemap twice
+		_bloom(underwater_environment, quality)
 	if quality >= Quality.MEDIUM:
 		shafts = _shafts(8 if quality == Quality.HIGH else 6)
 		camera.add_child(shafts)
@@ -107,6 +105,23 @@ func _ready():
 		underwater_environment.adjustment_enabled = true
 		underwater_environment.adjustment_saturation = 1.2
 	_find_suns.call_deferred()
+
+
+static func _bloom(env: Environment, level: int):
+	env.glow_enabled = true
+	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SCREEN
+	env.glow_intensity = 0.55
+	env.glow_strength = 1.0
+	env.glow_bloom = 0.015
+	env.glow_hdr_threshold = 0.95
+	env.glow_hdr_scale = 2.0
+	# wide and soft: the smaller levels only at high
+	for i in 7:
+		env.set_glow_level(i, 0.0)
+	env.set_glow_level(2, 0.6 if level == Quality.HIGH else 0.0)
+	env.set_glow_level(3, 1.0)
+	env.set_glow_level(4, 1.0)
+	env.set_glow_level(5, 0.7)
 
 
 # a quad that covers the screen of every camera that draws FX_LAYER (its shader puts it there)
