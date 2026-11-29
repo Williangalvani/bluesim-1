@@ -4,23 +4,137 @@ extends Node
 # camera's underwater environment (scenery/underwaterEnvironment.tres) below the surface, and the camera waterline's
 # sky above it.
 # Everything here works the same on the compatibility renderer (the web build) as on Forward+: no SDFGI, volumetric fog
-# or screen-space effects.
+# or screen-space effects. The shaders it sets up share the water's optics through the water_* global shader uniforms
+# (project.godot, scripts/fx/water_optics.gdshaderinc), which it sets every frame.
+#
+# Quality: low | medium | high, from the `quality=` user argument, else the web page's ?quality=, else the project
+# setting bluesim/visuals/quality, else (auto) medium on the web and high on the desktop.
+#   low: the environment alone, its light dimmed and tinted by the camera's depth
+#   medium: + the water column pass (scripts/fx/water_column.gdshader), colour lost per pixel with distance and depth
 
 const CameraWaterline = preload("res://scripts/camera_waterline.gd")
+const WATER_COLUMN_SHADER = preload("res://scripts/fx/water_column.gdshader")
+
+enum Quality { LOW, MEDIUM, HIGH }
+const QUALITY_SETTING = "bluesim/visuals/quality"
+# the effects only BlueSim's own cameras see (not the Ping360's, whose cull mask is layers 1-2)
+const FX_LAYER = 1 << 19
+
+# per metre, what the water takes out of the light on top of the grey fog along a view: red first, then green
+const ABSORPTION = Vector3(0.1, 0.02, 0.0)
+# per metre, what the light from above loses on its way down, grey and colour
+const COLUMN_EXTINCTION = Vector3(0.12, 0.04, 0.025)
+
+static var _quality := -1
 
 var camera: Camera3D
 var underwater_environment: Environment
 var surface_environment: Environment
+var quality: int
+var water_column: MeshInstance3D
+# the level's suns and their colours as the level set them, and the environment's ambient light
+var suns := {}
+var ambient_color: Color
+var ambient_energy: float
+
+
+static func get_quality() -> int:
+	if _quality >= 0:
+		return _quality
+	var q = str(ProjectSettings.get_setting(QUALITY_SETTING, "auto"))
+	if OS.has_feature("web"):
+		var page = JavaScriptBridge.eval("new URLSearchParams(location.search).get('quality') ?? ''")
+		if page:
+			q = str(page)
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("quality="):
+			q = a.substr(8)
+	match q:
+		"low": _quality = Quality.LOW
+		"medium": _quality = Quality.MEDIUM
+		"high": _quality = Quality.HIGH
+		_: _quality = Quality.MEDIUM if OS.has_feature("web") else Quality.HIGH
+	return _quality
 
 
 func _init(vehicle_camera: Camera3D):
 	camera = vehicle_camera
 	underwater_environment = camera.environment
 	surface_environment = CameraWaterline.make_surface_environment()
+	ambient_color = underwater_environment.ambient_light_color
+	ambient_energy = underwater_environment.ambient_light_energy
+	quality = get_quality()
+
+
+func _ready():
+	print("underwater look: quality %s on %s" % [Quality.keys()[quality].to_lower(), RenderingServer.get_current_rendering_method()])
+	if quality >= Quality.MEDIUM:
+		water_column = _screen_quad(WATER_COLUMN_SHADER, RenderingServer.MATERIAL_RENDER_PRIORITY_MIN)
+		camera.add_child(water_column)
+		# the compatibility renderer only draws into a float buffer, and tonemaps once at the end like Forward+, while
+		# glow is on; without it a pass that reads the screen would tonemap twice
+		if RenderingServer.get_current_rendering_method() == "gl_compatibility":
+			underwater_environment.glow_enabled = true
+			underwater_environment.glow_intensity = 0.01
+			underwater_environment.glow_hdr_threshold = 4.0
+	# Forward+'s AgX takes more of the colour out than the compatibility renderer's: give some back, so the desktop
+	# looks like the web
+	if RenderingServer.get_current_rendering_method() != "gl_compatibility":
+		underwater_environment.adjustment_enabled = true
+		underwater_environment.adjustment_saturation = 1.2
+	_find_suns.call_deferred()
+
+
+# a quad that covers the screen of every camera that draws FX_LAYER (its shader puts it there)
+static func _screen_quad(shader: Shader, priority: int) -> MeshInstance3D:
+	var quad = MeshInstance3D.new()
+	quad.mesh = QuadMesh.new()
+	quad.mesh.size = Vector2(2, 2)
+	quad.material_override = ShaderMaterial.new()
+	quad.material_override.shader = shader
+	quad.material_override.render_priority = priority
+	quad.layers = FX_LAYER
+	quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	quad.extra_cull_margin = 16384
+	quad.ignore_occlusion_culling = true
+	return quad
+
+
+func _find_suns():
+	for sun in get_tree().root.find_children("*", "DirectionalLight3D", true, false):
+		suns[sun] = sun.light_color
 
 
 func _process(_delta):
 	_share_with_other_cameras()
+	_set_optics()
+
+
+func _set_optics():
+	var env = underwater_environment
+	RenderingServer.global_shader_parameter_set("water_surface_y", Globals.surface_altitude)
+	RenderingServer.global_shader_parameter_set("water_absorption", ABSORPTION)
+	RenderingServer.global_shader_parameter_set("water_column_extinction", COLUMN_EXTINCTION)
+	RenderingServer.global_shader_parameter_set("water_fog_density", env.fog_density if env.fog_enabled else 0.0)
+	var fog = env.fog_light_color.srgb_to_linear() * env.fog_light_energy
+	RenderingServer.global_shader_parameter_set("water_fog_color", Vector3(fog.r, fog.g, fog.b))
+	if quality == Quality.LOW:
+		# without the water column pass, the light everything gets is the light at the camera's depth
+		var depth = max(Globals.surface_altitude - camera.global_position.y, 0.0)
+		var left = _light_at_depth(depth)
+		env.ambient_light_color = _tinted(ambient_color, left)
+		for sun in suns:
+			if is_instance_valid(sun):
+				sun.light_color = _tinted(suns[sun], left)
+
+
+static func _light_at_depth(depth: float) -> Vector3:
+	return Vector3(exp(-COLUMN_EXTINCTION.x * depth), exp(-COLUMN_EXTINCTION.y * depth), exp(-COLUMN_EXTINCTION.z * depth))
+
+
+static func _tinted(color: Color, by: Vector3) -> Color:
+	var linear = color.srgb_to_linear()
+	return Color(linear.r * by.x, linear.g * by.y, linear.b * by.z).linear_to_srgb()
 
 
 # the other cameras in the vehicle camera's view that have no environment of their own (BlueSim's third-person camera),
