@@ -66,6 +66,13 @@ uniform mat4	projector;										// Projector matrix, mostly the matric of the s
 uniform sampler2DArray caustic_sampler : hint_default_black;			// Caustic sampler, (Texture array with 16 Textures for the animation)
 
 
+// BlueSim: what is above the water, drawn over a clear background by a camera just above the surface
+// (scripts/fx/underwater_look.gd, from quality medium; sky_view_on is 0 while it does not draw), and the matrix from the
+// world to its picture; Snell's window shows it over the sky it paints
+uniform sampler2D sky_view : hint_default_transparent, filter_linear, repeat_disable;
+uniform mat4 sky_view_matrix;
+uniform float sky_view_on = 0.0;
+
 // Vertex -> Fragment:
 varying float 	vertex_height;									// Height of the water surface
 varying vec3 	vertex_normal;									// Vertex normal -> Needed for refraction calculation
@@ -168,6 +175,24 @@ void fragment()
 		vec3 sky = mix(vec3(0.7, 0.85, 0.95), vec3(0.22, 0.48, 0.88), sqrt(max(sky_dir.y, 0.0))) * 2.0;
 		float sun_dot = max(dot(sky_dir, to_sun), 0.0);
 		sky += vec3(1.0, 0.95, 0.85) * (8.0 * pow(sun_dot, 400.0) + 0.8 * pow(sun_dot, 12.0));
+		// what stands above the water, where the view through the window meets it: seen from the camera at the surface,
+		// as if it were a few metres on along the bent ray (near enough for the boat beside the view, and the waves
+		// move it about more than the difference)
+		if (sky_view_on > 0.5) {
+			vec3 at = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz + normalize(through) * 6.0;
+			vec4 clip = sky_view_matrix * vec4(at, 1.0);
+			if (clip.w > 0.0) {
+				vec2 ndc = clip.xy / clip.w;
+				vec2 uv = vec2(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
+				vec4 above = texture(sky_view, uv);
+				// its picture fades out at its edges, where the painted sky alone goes on
+				vec2 inside = smoothstep(vec2(0.0), vec2(0.06), uv) * smoothstep(vec2(0.0), vec2(0.06), 1.0 - uv);
+				// the side of it that faces the water is not as bright as the sky behind it: even a white hull shows
+				// against the window, a shade darker
+				vec3 lit = srgb_to_linear_ext(above.rgb) * 1.05;
+				sky = mix(sky, lit, above.a * inside.x * inside.y);
+			}
+		}
 		// the water under the surface, mirrored
 		vec3 mirrored = reflect(up_ray, n);
 		vec3 below = water_haze(mirrored, 0.0, 30.0);
