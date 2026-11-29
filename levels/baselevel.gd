@@ -48,6 +48,7 @@ func _ready():
 		sun.directional_shadow_max_distance = min(sun.directional_shadow_max_distance, SUN_SHADOW_DISTANCE)
 	add_child(level)
 	_use_bluesim_god_rays(level)
+	_draw_3d_in_root(false)
 	if _tether_bench_requested():
 		add_child(load("res://rope/tether_bench.gd").new())
 	elif _tether_bench_requested("spoolbench"):
@@ -71,6 +72,17 @@ func _use_bluesim_god_rays(level: Node):
 		m.set_shader_parameter("surface_y", Globals.surface_altitude)
 		m.set_shader_parameter("floor_y", (rays.global_transform * rays.get_aabb()).position.y)
 		rays.material_override = m
+
+
+# everything this scene shows of the 3D world is drawn by the SubViewports it holds (ViewportCamera's covers the whole
+# window), but the level's own camera (the reef's PreviewCamera) is current in the root viewport, which drew the whole
+# level a second time every frame under them; the menu the desktop build comes back to has its own 3D, so give it back
+func _draw_3d_in_root(on: bool):
+	get_viewport().disable_3d = not on
+
+
+func _exit_tree():
+	_draw_3d_in_root(true)
 
 
 func _tether_bench_requested(key := "tetherbench") -> bool:
