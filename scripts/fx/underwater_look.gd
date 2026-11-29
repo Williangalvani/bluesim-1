@@ -15,6 +15,9 @@ extends Node
 #     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone);
 #     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells; 1500 specks of snow
 #   high: 8x8 cells of shafts, 3000 specks, glow level 3 too
+# Snell's window (scenery/shaders/underwater.gdshader) shows the sky it paints at low; from medium up, also what is
+# above the water as a small camera at the surface above the view sees it, every other frame at medium (256 px),
+# every frame at high (320 px), only while the view is under the water and looks up enough to see the window.
 # At every quality floating hulls (the support boat's, group "boats") are lit from below under the water rather than
 # flat (scripts/fx/hull_underwater.gdshader), with the caustics' shimmer on them from medium up.
 # At every quality the vehicle's lamps keep the colour of what they light (the water column pass), light up the snow in
@@ -32,6 +35,8 @@ enum Quality { LOW, MEDIUM, HIGH }
 const QUALITY_SETTING = "bluesim/visuals/quality"
 # the effects only BlueSim's own cameras see (not the Ping360's, whose cull mask is layers 1-2)
 const FX_LAYER = 1 << 19
+# what stands above the water and shows through Snell's window from below (the boats), as well as on its own layers
+const ABOVE_WATER_LAYER = 1 << 18
 
 # per metre, what the water takes out of the light on top of the grey fog along a view: red first, then green
 const ABSORPTION = Vector3(0.1, 0.02, 0.0)
@@ -44,6 +49,11 @@ const SCATTER_COLOR = Color(0.05, 0.41, 0.52)
 const SUN_HAZE = 0.6
 # water's refractive index, for the way the sunlight goes once in it
 const WATER_IOR = 1.33
+# Snell's window's view of what is above the water: degrees across, and tilted toward the view at most; m above the
+# water
+const SKY_VIEW_FOV = 140.0
+const SKY_VIEW_TILT = 20.0
+const SKY_VIEW_HEIGHT = 0.1
 # how bright the water column pass's caustics are
 const CAUSTICS = 1.3
 # m, the lamps' beams in the water
@@ -68,6 +78,11 @@ var lamps: Array[SpotLight3D] = []
 var lamp_colors := {}
 var beams: Array[MeshInstance3D] = []
 var exposure: float
+# what is above the water, for Snell's window: the camera at the surface and its picture, and the water's materials
+var sky_view: SubViewport
+var sky_camera: Camera3D
+var sky_frame := 0
+var water_materials: Array[ShaderMaterial] = []
 # the level's suns and their colours as the level set them, and the environment's ambient light
 var suns := {}
 # the level's own caustics, which the water column pass's replace
@@ -117,6 +132,8 @@ func _ready():
 	if quality >= Quality.MEDIUM:
 		shafts = _shafts(8 if quality == Quality.HIGH else 6)
 		camera.add_child(shafts)
+	if quality >= Quality.MEDIUM:
+		_make_sky_view(320 if quality == Quality.HIGH else 256)
 	snow = _snow([600, 1500, 3000][quality])
 	camera.add_child(snow)
 	for lamp in camera.get_parent().get_children():
@@ -259,6 +276,16 @@ func _find_suns():
 		suns[sun] = sun.light_color
 	for boat in get_tree().get_nodes_in_group("boats"):
 		_shade_hull(boat, quality)
+		for shown in boat.find_children("*", "VisualInstance3D", true, false):
+			shown.layers |= ABOVE_WATER_LAYER
+	# the water's surface, whose underside is Snell's window
+	for mesh in get_tree().root.find_children("*", "MeshInstance3D", true, false):
+		var material = mesh.material_override
+		if material is ShaderMaterial and material.shader and material.shader.resource_path.ends_with("underwater.gdshader") \
+				and not material in water_materials:
+			water_materials.append(material)
+	if sky_view:
+		_set_water("sky_view", sky_view.get_texture())
 	if quality >= Quality.MEDIUM:
 		_find_level_caustics()
 
@@ -304,6 +331,68 @@ func _find_level_caustics():
 func _process(_delta):
 	_share_with_other_cameras()
 	_set_optics()
+	if sky_view:
+		_update_sky_view()
+
+
+# a camera just above the water, looking up, that draws only what stands above it (ABOVE_WATER_LAYER) over a clear
+# background, which the water's underside composites over the sky it paints in Snell's window. Wide (140 degrees) and
+# tilted toward where the view looks, up to just above the horizon; its picture covers the window but its rim, where
+# the painted sky alone shows. The sun is on the level's layers, not this camera's, so it draws no shadow map of its
+# own: what it shows is lit by the sky's even light and, for the boats, the sun their hull shader adds
+func _make_sky_view(size: int):
+	sky_view = SubViewport.new()
+	sky_view.name = "AboveWaterView"
+	sky_view.size = Vector2i(size, size)
+	sky_view.transparent_bg = true
+	sky_view.msaa_3d = Viewport.MSAA_DISABLED
+	sky_view.positional_shadow_atlas_size = 0
+	sky_view.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	sky_camera = Camera3D.new()
+	sky_camera.cull_mask = ABOVE_WATER_LAYER
+	sky_camera.fov = SKY_VIEW_FOV
+	sky_camera.near = 0.05
+	sky_camera.far = 150.0
+	var env = Environment.new()
+	env.background_mode = Environment.BG_CLEAR_COLOR
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color(0.75, 0.85, 1.0)
+	env.ambient_light_energy = 0.55
+	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	sky_camera.environment = env
+	sky_view.add_child(sky_camera)
+	add_child(sky_view)
+
+
+func _update_sky_view():
+	var view = camera.get_viewport()
+	var eye = view.get_camera_3d() if view else null
+	var looking = eye != null and eye.global_position.y < Globals.surface_altitude \
+			and -eye.global_basis.z.y > -0.15 and eye.global_position.y > Globals.surface_altitude - 60.0
+	if not looking:
+		sky_view.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		_set_water("sky_view_on", 0.0)
+		return
+	sky_frame += 1
+	if quality < Quality.HIGH and sky_frame % 2 == 0 and sky_frame > 1:
+		sky_view.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		return
+	var ahead = -eye.global_basis.z
+	var flat = Vector3(ahead.x, 0.0, ahead.z)
+	var up = Vector3.UP
+	if flat.length() > 0.05:
+		up = up.rotated(flat.normalized().cross(Vector3.UP).normalized(), -deg_to_rad(SKY_VIEW_TILT) * clamp(flat.length() * 1.5, 0.0, 1.0))
+	var at = Vector3(eye.global_position.x, Globals.surface_altitude + SKY_VIEW_HEIGHT, eye.global_position.z)
+	sky_camera.global_transform = Transform3D(Basis.looking_at(up, flat.normalized() if flat.length() > 0.05 else Vector3.FORWARD), at)
+	sky_view.render_target_update_mode = SubViewport.UPDATE_ONCE
+	var to_view = sky_camera.get_camera_projection() * Projection(sky_camera.global_transform.affine_inverse())
+	_set_water("sky_view_matrix", to_view)
+	_set_water("sky_view_on", 1.0)
+
+
+func _set_water(parameter: String, value):
+	for material in water_materials:
+		material.set_shader_parameter(parameter, value)
 
 
 func _set_optics():
