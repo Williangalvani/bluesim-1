@@ -15,6 +15,8 @@ extends Node
 #     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone);
 #     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells; 1500 specks of snow
 #   high: 8x8 cells of shafts, 3000 specks, glow level 3 too
+# From medium up the water column pass also darkens the crevices, the gaps between rocks and corals and what is under
+# their overhangs, from the depth around each point (6 looks at medium, 10 at high, within 0.4 m)
 # From medium up the caustics are not drawn where something nearer the sun is in the way (under the boat, rocks, coral
 # overhangs): an orthographic camera looking down along the sunlight in the water draws what it meets first into a
 # small map (scripts/fx/caustic_shadow_map.gdshader) around and ahead of the view, 48 m across, 512 px every half
@@ -146,6 +148,7 @@ func _ready():
 	print("underwater look: quality %s on %s" % [Quality.keys()[quality].to_lower(), RenderingServer.get_current_rendering_method()])
 	if quality >= Quality.MEDIUM:
 		water_column = _screen_quad(WATER_COLUMN_SHADER, RenderingServer.MATERIAL_RENDER_PRIORITY_MIN)
+		water_column.material_override.set_shader_parameter("crevice_taps", 10 if quality == Quality.HIGH else 6)
 		camera.add_child(water_column)
 		# a soft bloom round what is brighter than white: the sun in Snell's window, the window itself, the shafts, the
 		# lamps. The compatibility renderer also needs glow on to draw into a float buffer and tonemap once at the end
