@@ -3,6 +3,9 @@ extends Control
 # in metres; the water fog hides anything further away, and each shadow split redraws every multimesh whole
 const SUN_SHADOW_DISTANCE = 30
 const LEVEL_GOD_RAYS = preload("res://scripts/fx/level_god_rays.gdshader")
+# m under BlueSim's surface where whatever grows up from a level's seabed ends at the most (the waves' troughs are a few
+# cm down, and the water's underside must not cut through it)
+const PLANT_CLEARANCE = 0.35
 
 func _enter_tree():
 	_choose_level()
@@ -48,6 +51,7 @@ func _ready():
 		sun.directional_shadow_max_distance = min(sun.directional_shadow_max_distance, SUN_SHADOW_DISTANCE)
 	add_child(level)
 	_use_bluesim_god_rays(level)
+	_keep_plants_under_water(level)
 	_draw_3d_in_root(false)
 	if _tether_bench_requested():
 		add_child(load("res://rope/tether_bench.gd").new())
@@ -72,6 +76,37 @@ func _use_bluesim_god_rays(level: Node):
 		m.set_shader_parameter("surface_y", Globals.surface_altitude)
 		m.set_shader_parameter("floor_y", (rays.global_transform * rays.get_aabb()).position.y)
 		rays.material_override = m
+
+
+# a level built for a higher surface (the reef's was 3.4 m above BlueSim's) has plants that stand out of the water: its
+# tallest kelp did, by up to 6 m. Shorten those, in height only and from their foot, to end under the surface. Only
+# what is drawn alone: a MultiMesh's instances (the reef's kelp, seagrass, corals) that stand on the bottom, more than
+# a metre down, and are taller than a metre; and none of a MultiMesh with collision shapes of its own (a kelp that pushes
+# back, like the reef's v10 KelpZones, whose shapes would no longer match), which is reported and left as it is
+func _keep_plants_under_water(level: Node):
+	var top_y = Globals.surface_altitude - PLANT_CLEARANCE
+	var shortened = 0
+	for plants in level.find_children("*", "MultiMeshInstance3D", true, false):
+		var mm: MultiMesh = plants.multimesh
+		if mm == null or mm.mesh == null or mm.transform_format != MultiMesh.TRANSFORM_3D:
+			continue
+		var shape = mm.mesh.get_aabb()
+		var solid = not plants.find_children("*", "CollisionObject3D", true, false).is_empty()
+		for i in mm.instance_count:
+			var t = mm.get_instance_transform(i)
+			var placed = plants.global_transform * t
+			var foot = placed.origin.y
+			var top = (placed * shape).end.y
+			if top <= top_y or foot > Globals.surface_altitude - 1.0 or top - foot < 1.0:
+				continue
+			if solid:
+				push_warning("%s: instance %d stands %.2f m out of the water, and has collision shapes: left as it is" % [plants.name, i, top - Globals.surface_altitude])
+				continue
+			t.basis = t.basis * Basis.from_scale(Vector3(1, (top_y - foot) / (top - foot), 1))
+			mm.set_instance_transform(i, t)
+			shortened += 1
+	if shortened:
+		print("level: %d plants shortened to end %.2f m under the surface" % [shortened, PLANT_CLEARANCE])
 
 
 # everything this scene shows of the 3D world is drawn by the SubViewports it holds (ViewportCamera's covers the whole
