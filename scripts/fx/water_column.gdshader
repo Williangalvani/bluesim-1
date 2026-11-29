@@ -23,6 +23,40 @@ uniform float caustic_map_reach = 40.0;
 uniform float caustic_map_texel = 0.1;
 uniform float caustic_map_bias = 0.12;
 
+// the crevices' darkening: how many looks round a point in the depth (0: none), how far (m), and how much darker the
+// most hemmed-in spots get
+uniform int crevice_taps = 0;
+uniform float crevice_radius = 0.4;
+uniform float crevice_strength = 0.75;
+
+// how open a point is to the water's light around it (1 in the open, less in a crevice, under an overhang, at the foot
+// of a rock), from what is nearer the camera within crevice_radius in front of it in the depth picture, looked at
+// crevice_taps times on a spiral turned by a noise of the pixel, which the 2x2 average after this smooths out
+float crevice_openness(vec3 view_point, vec3 view_normal, vec2 uv0, vec2 frag, mat4 projection, mat4 inv_projection) {
+	float reach_uv = crevice_radius * projection[1][1] * 0.5 / max(-view_point.z, 0.05);
+	vec2 aspect = vec2(projection[0][0] / projection[1][1], 1.0);
+	float turn = fract(52.9829189 * fract(dot(frag, vec2(0.06711056, 0.00583715)))) * 6.2831;
+	float closed = 0.0;
+	for (int i = 0; i < crevice_taps; i++) {
+		float a = turn + float(i) * 2.39996;
+		float r = (float(i) + 0.5) / float(crevice_taps);
+		vec2 uv = uv0 + vec2(cos(a), sin(a)) * aspect * reach_uv * r;
+		float depth = textureLod(depth_texture, uv, 0.0).r;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+		vec3 ndc = vec3(uv, depth) * 2.0 - 1.0;
+#else
+		vec3 ndc = vec3(uv * 2.0 - 1.0, depth);
+#endif
+		vec4 v = inv_projection * vec4(ndc, 1.0);
+		vec3 to = v.xyz / v.w - view_point;
+		float dist = length(to);
+		// what rises in front of the surface hems it in, the nearer the more; what is far behind it (a blade of grass
+		// in front of the sand metres behind) does not
+		closed += clamp(dot(to, view_normal) / max(dist, 0.001) - 0.15, 0.0, 1.0) * (1.0 - smoothstep(crevice_radius, crevice_radius * 2.0, dist));
+	}
+	return 1.0 - closed / float(crevice_taps);
+}
+
 // how much of the sunlight the caustics are made of reaches a point (1 where nothing is in its way, off the map too),
 // from four looks round it in the shadow map, for a soft edge
 float caustic_light(vec3 world, vec3 normal) {
@@ -75,11 +109,25 @@ void fragment() {
 	// renderer sRGB), to put it back in linear on both: what is left is the light off the surface, losing its colour
 	float fog = water_fog_amount(d);
 	vec3 surface = from_buffer(max(color - to_buffer(water_fog_color) * fog, vec3(0.0)) / max(1.0 - fog, 0.001));
-	// the caustics, on whatever faces the sun, fading with depth, and before they shimmer into a blur in the distance
 	float far = step(0.999, d / 600.0);
+	vec3 normal = normalize(cross(dFdy(world), dFdx(world)));
+	normal *= sign(dot(normal, CAMERA_POSITION_WORLD - world));
+	// darker in the crevices, under overhangs and between the rocks and corals, where less of the water's light gets
+	// in; up close only, where they show
+	float openness = 1.0;
+	if (crevice_taps > 0 && d < 16.0) {
+		vec3 view_normal = normalize((VIEW_MATRIX * vec4(normal, 0.0)).xyz);
+		openness = crevice_openness(view.xyz, view_normal, SCREEN_UV, FRAGCOORD.xy, PROJECTION_MATRIX, INV_PROJECTION_MATRIX);
+	}
+	// over each 2x2 block of pixels, which the GPU shades together, the average: the noise of the spiral's turn goes
+	vec2 odd = mod(floor(FRAGCOORD.xy), 2.0);
+	openness += dFdx(openness) * (0.5 - odd.x);
+	openness += dFdy(openness) * (0.5 - odd.y);
+	if (crevice_taps > 0 && d < 16.0) {
+		surface *= mix(1.0, clamp(openness, 0.0, 1.0), crevice_strength * (1.0 - smoothstep(10.0, 16.0, d)));
+	}
+	// the caustics, on whatever faces the sun, fading with depth, and before they shimmer into a blur in the distance
 	if (water_caustics > 0.0 && far < 0.5) {
-		vec3 normal = normalize(cross(dFdy(world), dFdx(world)));
-		normal *= sign(dot(normal, CAMERA_POSITION_WORLD - world));
 		float facing = clamp(dot(normal, -water_sun_direction) * 1.4, 0.0, 1.0);
 		float fade = water_caustics * facing * exp(-0.06 * water_depth_at(world.y)) * (1.0 - smoothstep(10.0, 28.0, d));
 		if (fade > 0.002) {
