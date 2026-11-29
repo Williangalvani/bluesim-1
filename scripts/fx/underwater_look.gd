@@ -15,6 +15,11 @@ extends Node
 #     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone);
 #     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells; 1500 specks of snow
 #   high: 8x8 cells of shafts, 3000 specks, glow level 3 too
+# From medium up the caustics are not drawn where something nearer the sun is in the way (under the boat, rocks, coral
+# overhangs): an orthographic camera looking down along the sunlight in the water draws what it meets first into a
+# small map (scripts/fx/caustic_shadow_map.gdshader) around and ahead of the view, 48 m across, 512 px every half
+# second at medium, 1024 px six times a second at high, and sooner when the view has gone far from it; the water column
+# pass looks the caustics' light up in it.
 # Snell's window (scenery/shaders/underwater.gdshader) shows the sky it paints at low; from medium up, also what is
 # above the water as a small camera at the surface above the view sees it, every other frame at medium (256 px),
 # every frame at high (320 px), only while the view is under the water and looks up enough to see the window.
@@ -30,6 +35,7 @@ const WATER_SHAFTS_SHADER = preload("res://scripts/fx/water_shafts.gdshader")
 const MARINE_SNOW_SHADER = preload("res://scripts/fx/marine_snow.gdshader")
 const LAMP_BEAM_SHADER = preload("res://scripts/fx/lamp_beam.gdshader")
 const HULL_SHADER = preload("res://scripts/fx/hull_underwater.gdshader")
+const CAUSTIC_SHADOW_MAP_SHADER = preload("res://scripts/fx/caustic_shadow_map.gdshader")
 
 enum Quality { LOW, MEDIUM, HIGH }
 const QUALITY_SETTING = "bluesim/visuals/quality"
@@ -37,6 +43,8 @@ const QUALITY_SETTING = "bluesim/visuals/quality"
 const FX_LAYER = 1 << 19
 # what stands above the water and shows through Snell's window from below (the boats), as well as on its own layers
 const ABOVE_WATER_LAYER = 1 << 18
+# the quad that writes the caustics' shadow map (only the map's camera draws it, see caustic_shadow_map.gdshader)
+const CAUSTIC_MAP_LAYER = 1 << 17
 
 # per metre, what the water takes out of the light on top of the grey fog along a view: red first, then green
 const ABSORPTION = Vector3(0.1, 0.02, 0.0)
@@ -49,6 +57,13 @@ const SCATTER_COLOR = Color(0.05, 0.41, 0.52)
 const SUN_HAZE = 0.6
 # water's refractive index, for the way the sunlight goes once in it
 const WATER_IOR = 1.33
+# the caustics' shadow map: m across, m of reach along the sunlight, m above the surface it starts from, how far the view
+# may go from its middle before it is drawn again, and m from the light's first hit at which a point is in its shade
+const CAUSTIC_MAP_SPAN = 48.0
+const CAUSTIC_MAP_REACH = 40.0
+const CAUSTIC_MAP_ABOVE = 4.0
+const CAUSTIC_MAP_STRAY = 8.0
+const CAUSTIC_MAP_BIAS = 0.12
 # Snell's window's view of what is above the water: degrees across, and tilted toward the view at most; m above the
 # water
 const SKY_VIEW_FOV = 140.0
@@ -83,6 +98,13 @@ var sky_view: SubViewport
 var sky_camera: Camera3D
 var sky_frame := 0
 var water_materials: Array[ShaderMaterial] = []
+# the caustics' shadow map: its camera's picture, and the frames since it was drawn
+var caustic_map: SubViewport
+var caustic_camera: Camera3D
+var caustic_map_age := 1 << 20
+var caustic_map_center := Vector3.INF
+# the way the sunlight goes in the water
+var sun_down := Vector3.DOWN
 # the level's suns and their colours as the level set them, and the environment's ambient light
 var suns := {}
 # the level's own caustics, which the water column pass's replace
@@ -134,6 +156,7 @@ func _ready():
 		camera.add_child(shafts)
 	if quality >= Quality.MEDIUM:
 		_make_sky_view(320 if quality == Quality.HIGH else 256)
+		_make_caustic_map(1024 if quality == Quality.HIGH else 512)
 	snow = _snow([600, 1500, 3000][quality])
 	camera.add_child(snow)
 	for lamp in camera.get_parent().get_children():
@@ -333,6 +356,73 @@ func _process(_delta):
 	_set_optics()
 	if sky_view:
 		_update_sky_view()
+	if caustic_map:
+		_update_caustic_map()
+
+
+# an orthographic camera looking down along the sunlight in the water, over a quad that writes how far along it the
+# first thing it meets is; everything but BlueSim's own effects. It draws the level as it is lit, which it does not
+# need, so it draws seldom
+func _make_caustic_map(size: int):
+	caustic_map = SubViewport.new()
+	caustic_map.name = "CausticShadowMap"
+	caustic_map.size = Vector2i(size, size)
+	caustic_map.msaa_3d = Viewport.MSAA_DISABLED
+	caustic_map.positional_shadow_atlas_size = 0
+	caustic_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	caustic_camera = Camera3D.new()
+	caustic_camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+	caustic_camera.size = CAUSTIC_MAP_SPAN
+	caustic_camera.near = 0.0
+	caustic_camera.far = CAUSTIC_MAP_REACH
+	caustic_camera.cull_mask = ((1 << 20) - 1) & ~FX_LAYER & ~ABOVE_WATER_LAYER
+	var env = Environment.new()
+	env.background_mode = Environment.BG_CLEAR_COLOR
+	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
+	caustic_camera.environment = env
+	caustic_map.add_child(caustic_camera)
+	var quad = _screen_quad(CAUSTIC_SHADOW_MAP_SHADER, RenderingServer.MATERIAL_RENDER_PRIORITY_MAX)
+	quad.layers = CAUSTIC_MAP_LAYER
+	quad.material_override.set_shader_parameter("map_layers", caustic_camera.cull_mask)
+	quad.material_override.set_shader_parameter("map_far", CAUSTIC_MAP_REACH)
+	caustic_camera.add_child(quad)
+	add_child(caustic_map)
+	var column: ShaderMaterial = water_column.material_override
+	column.set_shader_parameter("caustic_map", caustic_map.get_texture())
+	column.set_shader_parameter("caustic_map_on", 0.0)
+
+
+func _update_caustic_map():
+	var view = camera.get_viewport()
+	var eye = view.get_camera_3d() if view else null
+	if eye == null or eye.global_position.y > Globals.surface_altitude:
+		caustic_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		return
+	caustic_map_age += 1
+	var ahead = -eye.global_basis.z
+	var center = eye.global_position + Vector3(ahead.x, 0.0, ahead.z).normalized() * CAUSTIC_MAP_SPAN / 6.0
+	var every = 10 if quality == Quality.HIGH else 30
+	var stray = Vector2(center.x - caustic_map_center.x, center.z - caustic_map_center.z).length() if caustic_map_center.is_finite() else INF
+	if caustic_map_age < every and stray < CAUSTIC_MAP_STRAY:
+		caustic_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		return
+	caustic_map_age = 0
+	caustic_map_center = center
+	# from above the water (and the boat), down along the sunlight to the middle of the map at the view's depth
+	var down = sun_down if sun_down.y < -0.2 else Vector3.DOWN
+	var start = center - down * ((Globals.surface_altitude + CAUSTIC_MAP_ABOVE - center.y) / -down.y)
+	var side = Vector3.RIGHT if abs(down.x) < 0.9 else Vector3.FORWARD
+	caustic_camera.global_transform = Transform3D(Basis.looking_at(down, side.cross(down).normalized()), start)
+	caustic_map.render_target_update_mode = SubViewport.UPDATE_ONCE
+	var column: ShaderMaterial = water_column.material_override
+	var to_map = caustic_camera.get_camera_projection() * Projection(caustic_camera.global_transform.affine_inverse())
+	column.set_shader_parameter("caustic_map_matrix", to_map)
+	column.set_shader_parameter("caustic_map_start", start)
+	column.set_shader_parameter("caustic_map_direction", down)
+	column.set_shader_parameter("caustic_map_reach", CAUSTIC_MAP_REACH)
+	column.set_shader_parameter("caustic_map_texel", CAUSTIC_MAP_SPAN / caustic_map.size.x)
+	column.set_shader_parameter("caustic_map_bias", CAUSTIC_MAP_BIAS)
+	column.set_shader_parameter("caustic_map_on", 1.0)
 
 
 # a camera just above the water, looking up, that draws only what stands above it (ABOVE_WATER_LAYER) over a clear
@@ -409,6 +499,7 @@ func _set_optics():
 			sun_color = Vector3(c.r, c.g, c.b)
 			break
 	RenderingServer.global_shader_parameter_set("water_sun_direction", sun_direction)
+	sun_down = sun_direction
 	RenderingServer.global_shader_parameter_set("water_sun_color", sun_color)
 	# Godot's fog, which everything transparent and the background still get, in the haze's colour looking level
 	var left = _light_at_depth(depth)

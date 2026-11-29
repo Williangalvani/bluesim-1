@@ -11,6 +11,44 @@ render_mode unshaded, fog_disabled, depth_draw_never, depth_test_disabled, cull_
 
 uniform sampler2D screen_texture : hint_screen_texture, filter_nearest, repeat_disable;
 uniform sampler2D depth_texture : hint_depth_texture, filter_nearest, repeat_disable;
+// the caustics' shadow map (scripts/fx/caustic_shadow_map.gdshader, scripts/fx/underwater_look.gd): how far along the
+// sunlight, from where its camera starts, the light first meets something, as a fraction of its reach; the matrix to
+// its picture, where and which way it looks, its texel in m and how far behind the first hit a point is in its shade
+uniform sampler2D caustic_map : hint_default_white, filter_nearest, repeat_disable;
+uniform float caustic_map_on = 0.0;
+uniform mat4 caustic_map_matrix;
+uniform vec3 caustic_map_start;
+uniform vec3 caustic_map_direction = vec3(0.0, -1.0, 0.0);
+uniform float caustic_map_reach = 40.0;
+uniform float caustic_map_texel = 0.1;
+uniform float caustic_map_bias = 0.12;
+
+// how much of the sunlight the caustics are made of reaches a point (1 where nothing is in its way, off the map too),
+// from four looks round it in the shadow map, for a soft edge
+float caustic_light(vec3 world, vec3 normal) {
+	if (caustic_map_on < 0.5) {
+		return 1.0;
+	}
+	// a little off the surface, so it does not shade itself
+	vec3 p = world + normal * caustic_map_texel * 1.5;
+	vec4 clip = caustic_map_matrix * vec4(p, 1.0);
+	vec2 uv = vec2(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w);
+	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+		return 1.0;
+	}
+	float along = dot(p - caustic_map_start, caustic_map_direction) - caustic_map_bias;
+	vec2 texel = vec2(1.0) / vec2(textureSize(caustic_map, 0));
+	float lit = 0.0;
+	for (int i = 0; i < 4; i++) {
+		vec2 o = vec2(float(i & 1), float(i >> 1)) * 2.0 - 1.0;
+		vec2 c = texture(caustic_map, uv + o * texel * 1.2).rg;
+		// its two bytes, as written
+		c = floor(c * 255.0 + 0.5);
+		float first = (c.r + c.g / 255.0) / 255.0 * caustic_map_reach;
+		lit += step(along, first);
+	}
+	return lit * 0.25;
+}
 
 void vertex() {
 	// a 2x2 quad straight onto the screen, whatever the camera
@@ -44,6 +82,9 @@ void fragment() {
 		normal *= sign(dot(normal, CAMERA_POSITION_WORLD - world));
 		float facing = clamp(dot(normal, -water_sun_direction) * 1.4, 0.0, 1.0);
 		float fade = water_caustics * facing * exp(-0.06 * water_depth_at(world.y)) * (1.0 - smoothstep(10.0, 28.0, d));
+		if (fade > 0.002) {
+			fade *= caustic_light(world, normal);
+		}
 		if (fade > 0.002) {
 			float c = water_caustics_at(world, TIME);
 			surface *= 1.0 + fade * (c - 0.25);
