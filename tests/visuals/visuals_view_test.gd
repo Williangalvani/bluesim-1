@@ -1,8 +1,9 @@
 extends Node
 ## Test harness (not part of the game): the reef level with the ROV held still, screenshots from the ROV camera and from a
 ## free camera behind it at fixed poses (shallow, mid depth, at the reef, over the seabed, looking up at the surface, above
-## the water looking down, and the ROV lights in a darker spot), then the average frame time over a few seconds at one
-## pose. Prints VISUALS lines (`VISUALS shot NAME ...` once each image is on screen, `VISUALS fps=...`).
+## the water looking down, the ROV lights in a darker spot, looking up at the support boat from beside it, close to
+## the coral's gaps and overhangs, and down at the boat's shadow on the sand), then the average frame time over a few
+## seconds at one pose. Prints VISUALS lines (`VISUALS shot NAME ...` once each image is on screen, `VISUALS fps=...`).
 ## For repeatable images run it with `--fixed-fps 60`, so the shaders' TIME and the particles advance by the same step
 ## every frame, and every pose waits a fixed number of frames.
 ## Args after `--`: out=DIR (default user://visuals; native only, the web driver takes its own screenshots), hold=S (stop
@@ -26,6 +27,8 @@ var web := OS.has_feature("web")
 
 const SETTLE_FRAMES = 150  # after moving the ROV: the particles it carries re-emitted around it, the shadows updated
 const FREE_FRAMES = 12  # after switching to the free camera at the same pose
+const CREVICE = Vector3(-4.3, -1.7, -5.2)
+const CREVICE_YAW = 128.0
 
 
 func _enter_tree():
@@ -188,6 +191,14 @@ func _run():
 		_free_behind()
 		ext.environment = null
 		await _shot("free_worldenv_mid", FREE_FRAMES)
+	# 1.8 m down beside the support boat (5.9 m long, across x from -11 to -5 at z 0.6), 40 degrees up at it, so its
+	# hull is seen from below and what is above the water near the rim of Snell's window
+	await _pose("up_boat", Vector3(-6.5, s - 1.8, 3.8), 110, 40)
+	# 1.2 m from the coral heads and table corals of the reef, a little above them and looking down into the gaps
+	# between them, where their overhangs shade the sand
+	await _pose("crevice", CREVICE, CREVICE_YAW, -22)
+	# 2.5 m over the sand beside the boat, down at the shadow the boat casts on it
+	await _pose("seabed_hull", Vector3(-5.5, -1.0, 2.5), 130, -28)
 	if measure_fps:
 		await _fps()
 
