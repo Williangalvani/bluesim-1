@@ -9,15 +9,17 @@ extends Node
 #
 # Quality: low | medium | high, from the `quality=` user argument, else the web page's ?quality=, else the project
 # setting bluesim/visuals/quality, else (auto) medium on the web and high on the desktop.
-#   low: the environment alone, its light dimmed and tinted by the camera's depth
+#   low: the environment alone, its light dimmed and tinted by the camera's depth; 600 specks of marine snow
+#     (scripts/fx/marine_snow.gdshader)
 #   medium: + the water column pass (scripts/fx/water_column.gdshader), colour lost per pixel with distance and depth,
 #     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone);
-#     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells
-#   high: 8x8 cells of shafts
+#     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells; 1500 specks of snow
+#   high: 8x8 cells of shafts, 3000 specks
 
 const CameraWaterline = preload("res://scripts/camera_waterline.gd")
 const WATER_COLUMN_SHADER = preload("res://scripts/fx/water_column.gdshader")
 const WATER_SHAFTS_SHADER = preload("res://scripts/fx/water_shafts.gdshader")
+const MARINE_SNOW_SHADER = preload("res://scripts/fx/marine_snow.gdshader")
 
 enum Quality { LOW, MEDIUM, HIGH }
 const QUALITY_SETTING = "bluesim/visuals/quality"
@@ -46,6 +48,7 @@ var surface_environment: Environment
 var quality: int
 var water_column: MeshInstance3D
 var shafts: MeshInstance3D
+var snow: MeshInstance3D
 # the level's suns and their colours as the level set them, and the environment's ambient light
 var suns := {}
 # the level's own caustics, which the water column pass's replace
@@ -96,6 +99,8 @@ func _ready():
 	if quality >= Quality.MEDIUM:
 		shafts = _shafts(8 if quality == Quality.HIGH else 6)
 		camera.add_child(shafts)
+	snow = _snow([600, 1500, 3000][quality])
+	camera.add_child(snow)
 	# Forward+'s AgX takes more of the colour out than the compatibility renderer's: give some back, so the desktop
 	# looks like the web
 	if RenderingServer.get_current_rendering_method() != "gl_compatibility":
@@ -136,6 +141,33 @@ static func _shafts(cells: int) -> MeshInstance3D:
 		for s in SEGMENTS:
 			var a = first + s * 2
 			indices.append_array([a, a + 1, a + 2, a + 1, a + 3, a + 2])
+	var node = _fx_mesh(vertices, uv, uv2, indices, WATER_SHAFTS_SHADER)
+	node.material_override.set_shader_parameter("cells", float(cells))
+	# over the water's underside, like the level's shafts
+	node.material_override.render_priority = 1
+	return node
+
+
+# the marine snow's mesh: a quad per speck, which its shader places round the camera
+static func _snow(count: int) -> MeshInstance3D:
+	var vertices = PackedVector3Array()
+	var uv = PackedVector2Array()
+	var uv2 = PackedVector2Array()
+	var indices = PackedInt32Array()
+	for i in count:
+		var first = vertices.size()
+		for c in [Vector2(-1, -1), Vector2(1, -1), Vector2(-1, 1), Vector2(1, 1)]:
+			vertices.append(Vector3.ZERO)
+			uv.append(c)
+			uv2.append(Vector2(i, 0))
+		indices.append_array([first, first + 1, first + 2, first + 1, first + 3, first + 2])
+	var node = _fx_mesh(vertices, uv, uv2, indices, MARINE_SNOW_SHADER)
+	# after the shafts
+	node.material_override.render_priority = 2
+	return node
+
+
+static func _fx_mesh(vertices, uv, uv2, indices, shader: Shader) -> MeshInstance3D:
 	var arrays = []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = vertices
@@ -147,10 +179,7 @@ static func _shafts(cells: int) -> MeshInstance3D:
 	var node = MeshInstance3D.new()
 	node.mesh = mesh
 	node.material_override = ShaderMaterial.new()
-	node.material_override.shader = WATER_SHAFTS_SHADER
-	node.material_override.set_shader_parameter("cells", float(cells))
-	# over the water's underside, like the level's shafts
-	node.material_override.render_priority = 1
+	node.material_override.shader = shader
 	node.layers = FX_LAYER
 	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	node.custom_aabb = AABB(Vector3(-1e5, -1e5, -1e5), Vector3(2e5, 2e5, 2e5))
