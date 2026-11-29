@@ -25,6 +25,13 @@ const ABSORPTION = Vector3(0.1, 0.02, 0.0)
 # per metre, what the light from above loses on its way down, grey and colour
 const COLUMN_EXTINCTION = Vector3(0.12, 0.04, 0.025)
 
+# the water's own glow looking level just under the surface (sRGB); Godot's fog gets it as it is at the camera's depth
+const SCATTER_COLOR = Color(0.05, 0.41, 0.52)
+# of the sun's light, how much shows as the bright haze toward it
+const SUN_HAZE = 0.6
+# water's refractive index, for the way the sunlight goes once in it
+const WATER_IOR = 1.33
+
 static var _quality := -1
 
 var camera: Camera3D
@@ -112,6 +119,27 @@ func _process(_delta):
 
 func _set_optics():
 	var env = underwater_environment
+	var depth = max(Globals.surface_altitude - camera.global_position.y, 0.0)
+	var scatter = SCATTER_COLOR.srgb_to_linear()
+	RenderingServer.global_shader_parameter_set("water_scatter_color", Vector3(scatter.r, scatter.g, scatter.b))
+	var sun_direction = Vector3(0, -1, 0)
+	var sun_color = Vector3.ZERO
+	for sun in suns:
+		if is_instance_valid(sun) and sun.is_visible_in_tree():
+			sun_direction = _refracted(-sun.global_basis.z)
+			var c = suns[sun].srgb_to_linear() * sun.light_energy * SUN_HAZE
+			sun_color = Vector3(c.r, c.g, c.b)
+			break
+	RenderingServer.global_shader_parameter_set("water_sun_direction", sun_direction)
+	RenderingServer.global_shader_parameter_set("water_sun_color", sun_color)
+	# Godot's fog, which everything transparent and the background still get, in the haze's colour looking level
+	var left = _light_at_depth(depth)
+	var level = Color(scatter.r * left.x, scatter.g * left.y, scatter.b * left.z) * 0.94
+	env.fog_light_color = level.linear_to_srgb()
+	env.fog_light_energy = 1.0
+	env.background_color = env.fog_light_color
+	# without the water column pass, Godot's own glow toward the sun
+	env.fog_sun_scatter = 0.15 if quality == Quality.LOW else 0.0
 	RenderingServer.global_shader_parameter_set("water_surface_y", Globals.surface_altitude)
 	RenderingServer.global_shader_parameter_set("water_absorption", ABSORPTION)
 	RenderingServer.global_shader_parameter_set("water_column_extinction", COLUMN_EXTINCTION)
@@ -120,12 +148,17 @@ func _set_optics():
 	RenderingServer.global_shader_parameter_set("water_fog_color", Vector3(fog.r, fog.g, fog.b))
 	if quality == Quality.LOW:
 		# without the water column pass, the light everything gets is the light at the camera's depth
-		var depth = max(Globals.surface_altitude - camera.global_position.y, 0.0)
-		var left = _light_at_depth(depth)
 		env.ambient_light_color = _tinted(ambient_color, left)
 		for sun in suns:
 			if is_instance_valid(sun):
 				sun.light_color = _tinted(suns[sun], left)
+
+
+# the way light going toward `toward` (down, from the air) goes on in the water
+static func _refracted(toward: Vector3) -> Vector3:
+	var across = Vector2(toward.x, toward.z) / WATER_IOR
+	var down = sqrt(max(1.0 - across.length_squared(), 0.0))
+	return Vector3(across.x, -down, across.y)
 
 
 static func _light_at_depth(depth: float) -> Vector3:

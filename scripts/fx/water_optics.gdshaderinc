@@ -12,6 +12,11 @@ global uniform vec3 water_absorption;
 // the environment's fog: its colour (linear) and density, which Godot mixes into everything opaque
 global uniform vec3 water_fog_color;
 global uniform float water_fog_density;
+// the light the water itself scatters toward the camera, looking level just under the surface (linear)
+global uniform vec3 water_scatter_color;
+// the way the sunlight goes in the water, refracted at the surface (pointing down), and its colour (linear)
+global uniform vec3 water_sun_direction;
+global uniform vec3 water_sun_color;
 // per metre, what the sunlight and the light of the sky lose on the way down to a point, all of it, grey and colour
 global uniform vec3 water_column_extinction;
 
@@ -63,6 +68,17 @@ vec3 water_light_at_depth(float depth) {
 // how deep a point is
 float water_depth_at(float y) {
 	return max(water_surface_y - y, 0.0);
+}
+
+// the colour of the haze looking along dir (unit, world) from a point at depth: brighter toward the surface and the
+// sun, darker downward and deeper; the light it scatters comes from the water around the middle of the view, at most
+// 12 m away, so a short look down is not as dark as the deep
+vec3 water_haze(vec3 dir, float camera_depth, float d) {
+	float depth = max(camera_depth - dir.y * min(d, 12.0) * 0.5, 0.0);
+	float up = 0.7 + 0.6 * smoothstep(-0.7, 0.9, dir.y);
+	float toward_sun = max(dot(dir, -water_sun_direction), 0.0);
+	vec3 sun = water_sun_color * (0.35 * pow(toward_sun, 6.0) + 0.6 * pow(toward_sun, 40.0));
+	return (water_scatter_color * up + sun) * water_light_at_depth(depth);
 }
 
 // Godot's fog amount for a point d metres from the camera (exponential fog, no height fog)

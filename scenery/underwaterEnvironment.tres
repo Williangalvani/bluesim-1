@@ -10,4 +10,4 @@ tonemap_mode = 4
 tonemap_exposure = 1.05
 fog_enabled = true
 fog_light_color = Color(0.07, 0.34, 0.42, 1)
-fog_density = 0.06
+fog_density = 0.045
