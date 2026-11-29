@@ -27,7 +27,10 @@ OR OTHER DEALINGS IN THE SOFTWARE.
 
 // For this shader min. GODOT 3.1.1 is required, because 3.1 has a depth buffer bug!
 shader_type 	spatial;
-render_mode 	cull_disabled,diffuse_burley,specular_disabled, blend_mix;
+render_mode 	cull_disabled,diffuse_burley,specular_disabled, blend_mix, fog_disabled;
+
+// BlueSim: the water's optics (surface height, haze, sun), shared with the other water shaders
+#include "res://scripts/fx/water_optics.gdshaderinc"
 
 
 // Wave settings:
@@ -143,16 +146,50 @@ void fragment()
 		// Set all values:
 	vec3 world_view = (INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz;
 	if (FRONT_FACING) {
-		float transparency_map = 1.0 - step(0.25, pow(max(0.0, dot(ref_normalmap, world_view)), 2.0));
-		ALBEDO = color_deep.rgb;
-		// Blend the deep_color with the original color based on brightness
-		EMISSION = mix(color_deep.rgb, color_shallow.rgb * (1.0 - transparency_map), (1.0 - transparency_map));
-		METALLIC = 1.0;
-		ROUGHNESS = 0.9;
-		SPECULAR = 0.0; // + depth_blend_pow * 0.4;
-		NORMAL_MAP = normalmap;
-		NORMAL_MAP_DEPTH = 1.25;
-		ALPHA = clamp(alpha_factor + 1.0 - transparency_map, 0.3, 1.0);
+		// seen from below (BlueSim): the sky through Snell's window overhead, bright, with the sun in it, and outside
+		// it, past the critical angle, the water below mirrored by total internal reflection, darker; all of it rippled
+		// by the normal maps, and hazed with distance like the rest of the water (Godot's fog is off for this)
+		vec2 ripple = (normalmap.rg * 2.0 - 1.0) * 0.22;
+		// the surface's normal, facing down into the water
+		vec3 n = normalize(vec3(ripple.x, -1.0, ripple.y));
+		vec3 to_camera = normalize(world_view);
+		vec3 up_ray = -to_camera;
+		vec3 through = refract(up_ray, n, 1.33);
+		float cos_i = max(dot(to_camera, n), 0.0);
+		// how much of the light from above comes through: Fresnel on the air side of the window, none past it
+		float sin_t = 1.33 * sqrt(max(1.0 - cos_i * cos_i, 0.0));
+		float cos_t = sqrt(max(1.0 - sin_t * sin_t, 0.0));
+		float transmitted = (1.0 - (0.02 + 0.98 * pow(1.0 - cos_t, 5.0))) * smoothstep(1.0, 0.97, sin_t);
+		// the sky: pale at the horizon, deeper blue overhead, and the sun's disc and glare where it is in the air
+		vec3 to_sun_water = -water_sun_direction;
+		vec2 sun_across = to_sun_water.xz * 1.33;
+		vec3 to_sun = vec3(sun_across.x, sqrt(max(1.0 - dot(sun_across, sun_across), 0.0)), sun_across.y);
+		vec3 sky_dir = normalize(through + vec3(0.0, 0.001, 0.0));
+		vec3 sky = mix(vec3(0.7, 0.85, 0.95), vec3(0.22, 0.48, 0.88), sqrt(max(sky_dir.y, 0.0))) * 2.0;
+		float sun_dot = max(dot(sky_dir, to_sun), 0.0);
+		sky += vec3(1.0, 0.95, 0.85) * (8.0 * pow(sun_dot, 400.0) + 0.8 * pow(sun_dot, 12.0));
+		// the water under the surface, mirrored
+		vec3 mirrored = reflect(up_ray, n);
+		vec3 below = water_haze(mirrored, 0.0, 30.0);
+		// the ripples' crests catch more light than their troughs, and the light from the window's edge reflects off
+		// the slopes just outside it
+		float crest = normalmap.r * normalmap.g;
+		sky *= 0.8 + 0.5 * crest;
+		below *= 0.65 + 1.1 * crest * crest;
+		float rim = smoothstep(0.9, 1.0, sin_t) * (1.0 - smoothstep(1.0, 1.12, sin_t));
+		below += vec3(0.3, 0.6, 0.7) * rim * (0.1 + 0.4 * crest);
+		vec3 surface_color = mix(below, sky, transmitted);
+		// the water between the camera and the surface
+		float d = length(VERTEX);
+		float fog = water_fog_amount(d);
+		vec3 haze = water_haze(up_ray, water_depth_at(CAMERA_POSITION_WORLD.y), d);
+		vec3 seen = surface_color * water_transmittance(d) * (1.0 - fog) + haze * fog;
+		ALBEDO = vec3(0.0);
+		METALLIC = 0.0;
+		ROUGHNESS = 1.0;
+		SPECULAR = 0.0;
+		EMISSION = to_buffer(seen);
+		ALPHA = 1.0;
 	} else {
 		// seen from above, the plane faces away: the water's colour under the sky's reflection, which takes over at
 		// grazing angles, rippled by the same normal maps
