@@ -15,11 +15,15 @@ extends Node
 #     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone);
 #     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells; 1500 specks of snow
 #   high: 8x8 cells of shafts, 3000 specks, glow level 3 too
+# At every quality the vehicle's lamps keep the colour of what they light (the water column pass), light up the snow in
+# their beams, and glow along them in the water (scripts/fx/lamp_beam.gdshader); and the image gets a little darker
+# deeper down, as the exposure of a camera that does not adapt all the way would.
 
 const CameraWaterline = preload("res://scripts/camera_waterline.gd")
 const WATER_COLUMN_SHADER = preload("res://scripts/fx/water_column.gdshader")
 const WATER_SHAFTS_SHADER = preload("res://scripts/fx/water_shafts.gdshader")
 const MARINE_SNOW_SHADER = preload("res://scripts/fx/marine_snow.gdshader")
+const LAMP_BEAM_SHADER = preload("res://scripts/fx/lamp_beam.gdshader")
 
 enum Quality { LOW, MEDIUM, HIGH }
 const QUALITY_SETTING = "bluesim/visuals/quality"
@@ -39,6 +43,14 @@ const SUN_HAZE = 0.6
 const WATER_IOR = 1.33
 # how bright the water column pass's caustics are
 const CAUSTICS = 1.3
+# m, the lamps' beams in the water
+const BEAM_LENGTH = 6.0
+# how much darker the image gets from 5 m to 15 m down
+const DEEP_EXPOSURE = 0.8
+# the compatibility renderer adds up lights on sRGB values, so the lamps light more there than on Forward+; at quality
+# low, with no glow, it draws into an 8-bit buffer as well, which clips them sooner
+const COMPATIBILITY_LAMPS = 0.72
+const COMPATIBILITY_LAMPS_LOW = 0.45
 
 static var _quality := -1
 
@@ -49,6 +61,10 @@ var quality: int
 var water_column: MeshInstance3D
 var shafts: MeshInstance3D
 var snow: MeshInstance3D
+var lamps: Array[SpotLight3D] = []
+var lamp_colors := {}
+var beams: Array[MeshInstance3D] = []
+var exposure: float
 # the level's suns and their colours as the level set them, and the environment's ambient light
 var suns := {}
 # the level's own caustics, which the water column pass's replace
@@ -83,6 +99,7 @@ func _init(vehicle_camera: Camera3D):
 	ambient_color = underwater_environment.ambient_light_color
 	ambient_energy = underwater_environment.ambient_light_energy
 	quality = get_quality()
+	exposure = underwater_environment.tonemap_exposure
 
 
 func _ready():
@@ -99,6 +116,14 @@ func _ready():
 		camera.add_child(shafts)
 	snow = _snow([600, 1500, 3000][quality])
 	camera.add_child(snow)
+	for lamp in camera.get_parent().get_children():
+		if lamp is SpotLight3D and lamp.visible:
+			lamps.append(lamp)
+			lamp_colors[lamp] = lamp.light_color
+			if RenderingServer.get_current_rendering_method() == "gl_compatibility":
+				lamp.light_color = lamp.light_color * (COMPATIBILITY_LAMPS_LOW if quality == Quality.LOW else COMPATIBILITY_LAMPS)
+			beams.append(_beam(lamp))
+			lamp.add_child(beams[-1])
 	# Forward+'s AgX takes more of the colour out than the compatibility renderer's: give some back, so the desktop
 	# looks like the web
 	if RenderingServer.get_current_rendering_method() != "gl_compatibility":
@@ -160,6 +185,30 @@ static func _shafts(cells: int) -> MeshInstance3D:
 	node.material_override.set_shader_parameter("cells", float(cells))
 	# over the water's underside, like the level's shafts
 	node.material_override.render_priority = 1
+	return node
+
+
+# a cone along the lamp's light, narrow end at the lamp
+static func _beam(lamp: SpotLight3D) -> MeshInstance3D:
+	var cone = CylinderMesh.new()
+	cone.bottom_radius = 0.03
+	cone.top_radius = tan(deg_to_rad(lamp.spot_angle) * 0.55) * BEAM_LENGTH
+	cone.height = BEAM_LENGTH
+	cone.radial_segments = 24
+	cone.rings = 6
+	cone.cap_top = false
+	cone.cap_bottom = false
+	var node = MeshInstance3D.new()
+	node.mesh = cone
+	node.material_override = ShaderMaterial.new()
+	node.material_override.shader = LAMP_BEAM_SHADER
+	node.material_override.set_shader_parameter("beam_length", BEAM_LENGTH)
+	node.material_override.render_priority = 3
+	node.layers = FX_LAYER
+	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# the cylinder's +y (its wide end) along the light's -z
+	node.transform = Transform3D(Basis(Vector3.RIGHT, -PI / 2), Vector3(0, 0, -BEAM_LENGTH / 2))
+	node.visible = false
 	return node
 
 
@@ -252,6 +301,9 @@ func _set_optics():
 	# the level's switches its effects back on as the camera goes back under, so every frame
 	for material in level_caustics:
 		material.set_shader_parameter("strength", 0.0)
+	_set_lamps()
+	# a camera that does not adapt all the way: a little darker deeper down
+	env.tonemap_exposure = exposure * lerp(1.0, DEEP_EXPOSURE, smoothstep(5.0, 15.0, depth))
 	# without the water column pass, Godot's own glow toward the sun
 	env.fog_sun_scatter = 0.15 if quality == Quality.LOW else 0.0
 	RenderingServer.global_shader_parameter_set("water_surface_y", Globals.surface_altitude)
@@ -266,6 +318,28 @@ func _set_optics():
 		for sun in suns:
 			if is_instance_valid(sun):
 				sun.light_color = _tinted(suns[sun], left)
+
+
+# the vehicle's lamps, as one light for the water shaders, and their beams while they are on
+func _set_lamps():
+	var position = Vector3.ZERO
+	var direction = Vector3.ZERO
+	var color = Color(0, 0, 0)
+	var cone = 0.5
+	var reach = 10.0
+	for lamp in lamps:
+		position += lamp.global_position / lamps.size()
+		direction += -lamp.global_basis.z
+		color += lamp_colors[lamp].srgb_to_linear() * lamp.light_energy
+		cone = cos(deg_to_rad(lamp.spot_angle))
+		reach = lamp.spot_range
+	for beam in beams:
+		beam.visible = color.get_luminance() > 0.001
+	RenderingServer.global_shader_parameter_set("water_lamp_position", position)
+	RenderingServer.global_shader_parameter_set("water_lamp_direction", direction.normalized() if direction else Vector3.FORWARD)
+	RenderingServer.global_shader_parameter_set("water_lamp_cone", cone)
+	RenderingServer.global_shader_parameter_set("water_lamp_range", reach)
+	RenderingServer.global_shader_parameter_set("water_lamp_color", Vector3(color.r, color.g, color.b))
 
 
 # the way light going toward `toward` (down, from the air) goes on in the water

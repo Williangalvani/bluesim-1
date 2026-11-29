@@ -254,6 +254,26 @@ water_caustics={
 "type": "float",
 "value": 0.0
 }
+water_lamp_position={
+"type": "vec3",
+"value": Vector3(0, 0, 0)
+}
+water_lamp_direction={
+"type": "vec3",
+"value": Vector3(0, 0, -1)
+}
+water_lamp_cone={
+"type": "float",
+"value": 0.5
+}
+water_lamp_range={
+"type": "float",
+"value": 10.0
+}
+water_lamp_color={
+"type": "vec3",
+"value": Vector3(0, 0, 0)
+}
 water_column_extinction={
 "type": "vec3",
 "value": Vector3(0.12, 0.04, 0.025)
