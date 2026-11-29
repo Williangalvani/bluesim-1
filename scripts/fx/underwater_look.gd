@@ -15,6 +15,8 @@ extends Node
 #     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone);
 #     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells; 1500 specks of snow
 #   high: 8x8 cells of shafts, 3000 specks, glow level 3 too
+# At every quality floating hulls (the support boat's, group "boats") are lit from below under the water rather than
+# flat (scripts/fx/hull_underwater.gdshader), with the caustics' shimmer on them from medium up.
 # At every quality the vehicle's lamps keep the colour of what they light (the water column pass), light up the snow in
 # their beams, and glow along them in the water (scripts/fx/lamp_beam.gdshader); and the image gets a little darker
 # deeper down, as the exposure of a camera that does not adapt all the way would.
@@ -24,6 +26,7 @@ const WATER_COLUMN_SHADER = preload("res://scripts/fx/water_column.gdshader")
 const WATER_SHAFTS_SHADER = preload("res://scripts/fx/water_shafts.gdshader")
 const MARINE_SNOW_SHADER = preload("res://scripts/fx/marine_snow.gdshader")
 const LAMP_BEAM_SHADER = preload("res://scripts/fx/lamp_beam.gdshader")
+const HULL_SHADER = preload("res://scripts/fx/hull_underwater.gdshader")
 
 enum Quality { LOW, MEDIUM, HIGH }
 const QUALITY_SETTING = "bluesim/visuals/quality"
@@ -254,8 +257,35 @@ static func _fx_mesh(vertices, uv, uv2, indices, shader: Shader) -> MeshInstance
 func _find_suns():
 	for sun in get_tree().root.find_children("*", "DirectionalLight3D", true, false):
 		suns[sun] = sun.light_color
+	for boat in get_tree().get_nodes_in_group("boats"):
+		_shade_hull(boat, quality)
 	if quality >= Quality.MEDIUM:
 		_find_level_caustics()
+
+
+# a boat's opaque glTF materials (flat colours, no textures) in the hull shader, which lights them under the water;
+# what is see-through (the windshield) or textured keeps its own
+static func _shade_hull(boat: Node, level: int):
+	var shaded = {}
+	for mesh in boat.find_children("*", "MeshInstance3D", true, false):
+		if mesh.mesh == null:
+			continue
+		for i in mesh.mesh.get_surface_count():
+			var material = mesh.get_active_material(i)
+			if not material is StandardMaterial3D or material.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED \
+					or material.albedo_texture != null:
+				continue
+			if not shaded.has(material):
+				var hull = ShaderMaterial.new()
+				hull.shader = HULL_SHADER
+				hull.resource_name = material.resource_name
+				hull.set_shader_parameter("albedo", material.albedo_color)
+				hull.set_shader_parameter("roughness", material.roughness)
+				hull.set_shader_parameter("metallic", material.metallic)
+				hull.set_shader_parameter("specular", material.metallic_specular)
+				hull.set_shader_parameter("shimmer", 1.0 if level >= Quality.MEDIUM else 0.0)
+				shaded[material] = hull
+			mesh.set_surface_override_material(i, shaded[material])
 
 
 # an additive pass after a level's material, with a caustics shader (the reef's sand has one)
