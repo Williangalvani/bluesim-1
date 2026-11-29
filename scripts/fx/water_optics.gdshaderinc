@@ -19,6 +19,13 @@ global uniform vec3 water_sun_direction;
 global uniform vec3 water_sun_color;
 // how bright the caustics the waves focus on what is under them are (0: none)
 global uniform float water_caustics;
+// the vehicle's lamps, as one: where they are, which way they point, the cosine of their cone's half angle, their
+// reach in metres, and their light (linear, times their energy; black while off)
+global uniform vec3 water_lamp_position;
+global uniform vec3 water_lamp_direction;
+global uniform float water_lamp_cone;
+global uniform float water_lamp_range;
+global uniform vec3 water_lamp_color;
 // per metre, what the sunlight and the light of the sky lose on the way down to a point, all of it, grey and colour
 global uniform vec3 water_column_extinction;
 
@@ -75,6 +82,15 @@ vec3 water_transmittance(float d) {
 // how much of the light from above is left at a depth
 vec3 water_light_at_depth(float depth) {
 	return exp(-water_column_extinction * depth);
+}
+
+// how much of the lamps' light reaches a point (linear), the water taking its colour along the way
+vec3 water_lamp_light(vec3 p) {
+	vec3 to = p - water_lamp_position;
+	float d = length(to);
+	float cone = smoothstep(water_lamp_cone, mix(water_lamp_cone, 1.0, 0.5), dot(to / max(d, 0.001), water_lamp_direction));
+	float reach = 1.0 - smoothstep(water_lamp_range * 0.6, water_lamp_range, d);
+	return water_lamp_color * cone * reach / (1.0 + d * d) * water_transmittance(d) * exp(-water_fog_density * d);
 }
 
 // how deep a point is

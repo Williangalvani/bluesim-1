@@ -13,6 +13,7 @@ uniform float box = 6.0;
 uniform float brightness = 6.0;
 
 varying float glow;
+varying vec3 lamp;
 varying vec2 corner;
 
 // an integer hash (PCG), since sin() of a large number has too few bits in a float to tell thousands of specks apart
@@ -45,6 +46,8 @@ void vertex() {
 	vec3 up = INV_VIEW_MATRIX[1].xyz;
 	VERTEX = place + (right * UV.x + up * UV.y) * shown;
 	corner = UV;
+	// in the lamps' beams the specks light up: what makes the beams show in the water
+	lamp = water_lamp_light(place) * (0.5 + r.y);
 	glow = (size / shown)
 		* smoothstep(0.15, 0.6, d) * (1.0 - smoothstep(box * 0.35, box * 0.5, d))
 		* (1.0 - water_fog_amount(d))
@@ -60,5 +63,5 @@ void fragment() {
 	float round = 1.0 - smoothstep(0.3, 1.0, length(corner));
 	vec3 light = (water_scatter_color * 1.6 + water_sun_color * 0.6)
 		* water_light_at_depth(water_depth_at(CAMERA_POSITION_WORLD.y));
-	ALBEDO = to_buffer_added(light * brightness * glow * round);
+	ALBEDO = to_buffer_added((light * brightness + lamp * 3.0) * glow * round);
 }

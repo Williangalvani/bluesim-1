@@ -49,7 +49,12 @@ void fragment() {
 			surface *= 1.0 + fade * (c - 0.25);
 		}
 	}
-	vec3 kept = water_transmittance(d) * water_light_at_depth(water_depth_at(world.y));
+	// the light from above lost its colour on the way down; the lamps' light did not come that way, so where they
+	// outshine the daylight the colour stays (their own path through the water is in water_lamp_light())
+	vec3 daylight = water_light_at_depth(water_depth_at(world.y));
+	vec3 lamp = water_lamp_light(world);
+	float lamp_share = dot(lamp, vec3(0.3, 0.5, 0.2)) / (dot(lamp, vec3(0.3, 0.5, 0.2)) + dot(daylight, vec3(0.3, 0.5, 0.2)) * 0.5 + 0.001);
+	vec3 kept = water_transmittance(d) * mix(daylight, vec3(1.0), lamp_share);
 	// and the haze is the water's own, by where the view goes
 	vec3 dir = normalize(world - CAMERA_POSITION_WORLD);
 	vec3 haze = water_haze(dir, water_depth_at(CAMERA_POSITION_WORLD.y), d);
