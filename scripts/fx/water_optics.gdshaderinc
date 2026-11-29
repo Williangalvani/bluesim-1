@@ -48,6 +48,16 @@ vec3 from_buffer(vec3 c) {
 #endif
 }
 
+// linear light to add onto what is on screen with blend_add: on the compatibility renderer it adds to sRGB values,
+// where the same light shows about 1.6 times brighter over the water's usual darks, so less of it
+vec3 to_buffer_added(vec3 linear) {
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	return linear * 1.6;
+#else
+	return linear;
+#endif
+}
+
 // a factor that scales linear light, for scaling what is on screen (sRGB-encoded on the compatibility renderer)
 vec3 buffer_factor(vec3 f) {
 #if CURRENT_RENDERER == RENDERER_COMPATIBILITY

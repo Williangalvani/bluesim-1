@@ -11,10 +11,13 @@ extends Node
 # setting bluesim/visuals/quality, else (auto) medium on the web and high on the desktop.
 #   low: the environment alone, its light dimmed and tinted by the camera's depth
 #   medium: + the water column pass (scripts/fx/water_column.gdshader), colour lost per pixel with distance and depth,
-#     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone)
+#     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone);
+#     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells
+#   high: 8x8 cells of shafts
 
 const CameraWaterline = preload("res://scripts/camera_waterline.gd")
 const WATER_COLUMN_SHADER = preload("res://scripts/fx/water_column.gdshader")
+const WATER_SHAFTS_SHADER = preload("res://scripts/fx/water_shafts.gdshader")
 
 enum Quality { LOW, MEDIUM, HIGH }
 const QUALITY_SETTING = "bluesim/visuals/quality"
@@ -42,6 +45,7 @@ var underwater_environment: Environment
 var surface_environment: Environment
 var quality: int
 var water_column: MeshInstance3D
+var shafts: MeshInstance3D
 # the level's suns and their colours as the level set them, and the environment's ambient light
 var suns := {}
 # the level's own caustics, which the water column pass's replace
@@ -89,6 +93,9 @@ func _ready():
 			underwater_environment.glow_enabled = true
 			underwater_environment.glow_intensity = 0.01
 			underwater_environment.glow_hdr_threshold = 4.0
+	if quality >= Quality.MEDIUM:
+		shafts = _shafts(8 if quality == Quality.HIGH else 6)
+		camera.add_child(shafts)
 	# Forward+'s AgX takes more of the colour out than the compatibility renderer's: give some back, so the desktop
 	# looks like the web
 	if RenderingServer.get_current_rendering_method() != "gl_compatibility":
@@ -110,6 +117,45 @@ static func _screen_quad(shader: Shader, priority: int) -> MeshInstance3D:
 	quad.extra_cull_margin = 16384
 	quad.ignore_occlusion_culling = true
 	return quad
+
+
+# the light shafts' mesh: a strip down each cell of a cells x cells grid, which their shader places around the camera
+static func _shafts(cells: int) -> MeshInstance3D:
+	const SEGMENTS = 10
+	var vertices = PackedVector3Array()
+	var uv = PackedVector2Array()
+	var uv2 = PackedVector2Array()
+	var indices = PackedInt32Array()
+	for i in cells * cells:
+		var first = vertices.size()
+		for s in SEGMENTS + 1:
+			for x in [-1.0, 1.0]:
+				vertices.append(Vector3.ZERO)
+				uv.append(Vector2(x, float(s) / SEGMENTS))
+				uv2.append(Vector2(i, 0))
+		for s in SEGMENTS:
+			var a = first + s * 2
+			indices.append_array([a, a + 1, a + 2, a + 1, a + 3, a + 2])
+	var arrays = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = vertices
+	arrays[Mesh.ARRAY_TEX_UV] = uv
+	arrays[Mesh.ARRAY_TEX_UV2] = uv2
+	arrays[Mesh.ARRAY_INDEX] = indices
+	var mesh = ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	var node = MeshInstance3D.new()
+	node.mesh = mesh
+	node.material_override = ShaderMaterial.new()
+	node.material_override.shader = WATER_SHAFTS_SHADER
+	node.material_override.set_shader_parameter("cells", float(cells))
+	# over the water's underside, like the level's shafts
+	node.material_override.render_priority = 1
+	node.layers = FX_LAYER
+	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	node.custom_aabb = AABB(Vector3(-1e5, -1e5, -1e5), Vector3(2e5, 2e5, 2e5))
+	node.top_level = true
+	return node
 
 
 func _find_suns():
