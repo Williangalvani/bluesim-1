@@ -37,6 +37,18 @@ void fragment() {
 	// renderer sRGB), to put it back in linear on both: what is left is the light off the surface, losing its colour
 	float fog = water_fog_amount(d);
 	vec3 surface = from_buffer(max(color - to_buffer(water_fog_color) * fog, vec3(0.0)) / max(1.0 - fog, 0.001));
+	// the caustics, on whatever faces the sun, fading with depth, and before they shimmer into a blur in the distance
+	float far = step(0.999, d / 600.0);
+	if (water_caustics > 0.0 && far < 0.5) {
+		vec3 normal = normalize(cross(dFdy(world), dFdx(world)));
+		normal *= sign(dot(normal, CAMERA_POSITION_WORLD - world));
+		float facing = clamp(dot(normal, -water_sun_direction) * 1.4, 0.0, 1.0);
+		float fade = water_caustics * facing * exp(-0.06 * water_depth_at(world.y)) * (1.0 - smoothstep(10.0, 28.0, d));
+		if (fade > 0.002) {
+			float c = water_caustics_at(world, TIME);
+			surface *= 1.0 + fade * (c - 0.25);
+		}
+	}
 	vec3 kept = water_transmittance(d) * water_light_at_depth(water_depth_at(world.y));
 	// and the haze is the water's own, by where the view goes
 	vec3 dir = normalize(world - CAMERA_POSITION_WORLD);

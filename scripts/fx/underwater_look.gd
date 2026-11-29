@@ -10,7 +10,8 @@ extends Node
 # Quality: low | medium | high, from the `quality=` user argument, else the web page's ?quality=, else the project
 # setting bluesim/visuals/quality, else (auto) medium on the web and high on the desktop.
 #   low: the environment alone, its light dimmed and tinted by the camera's depth
-#   medium: + the water column pass (scripts/fx/water_column.gdshader), colour lost per pixel with distance and depth
+#   medium: + the water column pass (scripts/fx/water_column.gdshader), colour lost per pixel with distance and depth,
+#     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone)
 
 const CameraWaterline = preload("res://scripts/camera_waterline.gd")
 const WATER_COLUMN_SHADER = preload("res://scripts/fx/water_column.gdshader")
@@ -31,6 +32,8 @@ const SCATTER_COLOR = Color(0.05, 0.41, 0.52)
 const SUN_HAZE = 0.6
 # water's refractive index, for the way the sunlight goes once in it
 const WATER_IOR = 1.33
+# how bright the water column pass's caustics are
+const CAUSTICS = 1.3
 
 static var _quality := -1
 
@@ -41,6 +44,8 @@ var quality: int
 var water_column: MeshInstance3D
 # the level's suns and their colours as the level set them, and the environment's ambient light
 var suns := {}
+# the level's own caustics, which the water column pass's replace
+var level_caustics: Array[ShaderMaterial] = []
 var ambient_color: Color
 var ambient_energy: float
 
@@ -110,6 +115,21 @@ static func _screen_quad(shader: Shader, priority: int) -> MeshInstance3D:
 func _find_suns():
 	for sun in get_tree().root.find_children("*", "DirectionalLight3D", true, false):
 		suns[sun] = sun.light_color
+	if quality >= Quality.MEDIUM:
+		_find_level_caustics()
+
+
+# an additive pass after a level's material, with a caustics shader (the reef's sand has one)
+func _find_level_caustics():
+	for mesh in get_tree().root.find_children("*", "MeshInstance3D", true, false):
+		if mesh.mesh == null:
+			continue
+		for i in mesh.get_surface_override_material_count():
+			var material = mesh.get_active_material(i)
+			var pass_material = material.next_pass if material else null
+			if pass_material is ShaderMaterial and pass_material.shader and "caustic" in pass_material.shader.code.to_lower() \
+					and not pass_material in level_caustics:
+				level_caustics.append(pass_material)
 
 
 func _process(_delta):
@@ -138,6 +158,10 @@ func _set_optics():
 	env.fog_light_color = level.linear_to_srgb()
 	env.fog_light_energy = 1.0
 	env.background_color = env.fog_light_color
+	RenderingServer.global_shader_parameter_set("water_caustics", CAUSTICS if quality >= Quality.MEDIUM else 0.0)
+	# the level's switches its effects back on as the camera goes back under, so every frame
+	for material in level_caustics:
+		material.set_shader_parameter("strength", 0.0)
 	# without the water column pass, Godot's own glow toward the sun
 	env.fog_sun_scatter = 0.15 if quality == Quality.LOW else 0.0
 	RenderingServer.global_shader_parameter_set("water_surface_y", Globals.surface_altitude)

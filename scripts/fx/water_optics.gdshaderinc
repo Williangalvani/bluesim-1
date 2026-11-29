@@ -17,6 +17,8 @@ global uniform vec3 water_scatter_color;
 // the way the sunlight goes in the water, refracted at the surface (pointing down), and its colour (linear)
 global uniform vec3 water_sun_direction;
 global uniform vec3 water_sun_color;
+// how bright the caustics the waves focus on what is under them are (0: none)
+global uniform float water_caustics;
 // per metre, what the sunlight and the light of the sky lose on the way down to a point, all of it, grey and colour
 global uniform vec3 water_column_extinction;
 
@@ -84,6 +86,49 @@ vec3 water_haze(vec3 dir, float camera_depth, float d) {
 // Godot's fog amount for a point d metres from the camera (exponential fog, no height fog)
 float water_fog_amount(float d) {
 	return 1.0 - exp(-d * water_fog_density);
+}
+
+vec2 water_hash2(vec2 p) {
+	p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+	return fract(sin(p) * 43758.5453);
+}
+
+// one layer of caustics: the bright web along the edges of drifting cells, 1 on a line and fading to 0 in a cell
+float water_caustic_layer(vec2 p, float t, float sharpness) {
+	vec2 cell = floor(p);
+	vec2 f = fract(p);
+	float f1 = 8.0;
+	float f2 = 8.0;
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			vec2 g = vec2(float(x), float(y));
+			vec2 o = 0.5 + 0.45 * sin(t + 6.2831 * water_hash2(cell + g));
+			vec2 r = g + o - f;
+			float dd = dot(r, r);
+			if (dd < f1) {
+				f2 = f1;
+				f1 = dd;
+			} else if (dd < f2) {
+				f2 = dd;
+			}
+		}
+	}
+	return exp(-(sqrt(f2) - sqrt(f1)) * sharpness);
+}
+
+// the caustics at a point of the world, where the light that reaches it came in through the surface: two layers
+// drifting their own ways, brightest where their webs cross; wider and softer deeper down
+float water_caustics_at(vec3 world, float t) {
+	float depth = water_depth_at(world.y);
+	vec2 entry = world.xz + water_sun_direction.xz / min(water_sun_direction.y, -0.2) * depth;
+	float spread = 1.0 + 0.08 * depth;
+	float sharpness = 16.0 / spread;
+	vec2 p = entry * 1.25 / spread;
+	// bend the cells' straight edges into the curves the waves draw
+	p += 0.22 * vec2(sin(p.y * 2.1 + t * 0.7), sin(p.x * 1.9 - t * 0.6));
+	float a = water_caustic_layer(p + vec2(0.11, 0.07) * t, t * 0.9, sharpness);
+	float b = water_caustic_layer(p * 1.31 + vec2(3.7, 1.3) - vec2(0.05, 0.13) * t, t * 1.1 + 2.0, sharpness);
+	return a * b * 3.0 + 0.35 * (a + b);
 }
 
 // a little noise to break up the banding of smooth dark gradients in an 8- or 10-bit buffer
