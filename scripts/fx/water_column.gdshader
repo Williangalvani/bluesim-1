@@ -11,17 +11,42 @@ render_mode unshaded, fog_disabled, depth_draw_never, depth_test_disabled, cull_
 
 uniform sampler2D screen_texture : hint_screen_texture, filter_nearest, repeat_disable;
 uniform sampler2D depth_texture : hint_depth_texture, filter_nearest, repeat_disable;
-// the caustics' shadow map (scripts/fx/caustic_shadow_map.gdshader, scripts/fx/underwater_look.gd): how far along the
-// sunlight, from where its camera starts, the light first meets something, as a fraction of its reach; the matrix to
-// its picture, where and which way it looks, its texel in m and how far behind the first hit a point is in its shade
-uniform sampler2D caustic_map : hint_default_white, filter_nearest, repeat_disable;
-uniform float caustic_map_on = 0.0;
-uniform mat4 caustic_map_matrix;
-uniform vec3 caustic_map_start;
-uniform vec3 caustic_map_direction = vec3(0.0, -1.0, 0.0);
-uniform float caustic_map_reach = 40.0;
-uniform float caustic_map_texel = 0.1;
-uniform float caustic_map_bias = 0.12;
+// the sun's depth maps (scripts/fx/sun_map.gdshader, scripts/fx/underwater_look.gd), the level's and the vehicle's:
+// how far along the sunlight, from where its camera starts, the light first meets something, as a fraction of their
+// reach; for each the matrix to its picture, where it starts, its picture's right and up in the world, m across and its
+// texel in m. Which way the sunlight goes, and how far behind the first hit a point of the level is in its shade
+uniform sampler2D sun_map : hint_default_white, filter_nearest, repeat_disable;
+uniform sampler2D vehicle_map : hint_default_white, filter_nearest, repeat_disable;
+uniform float sun_map_on = 0.0;
+uniform mat4 sun_map_matrix;
+uniform vec3 sun_map_start;
+uniform vec3 sun_map_right = vec3(1.0, 0.0, 0.0);
+uniform vec3 sun_map_up = vec3(0.0, 0.0, -1.0);
+uniform float sun_map_span = 36.0;
+uniform float sun_map_texel = 0.07;
+uniform mat4 vehicle_map_matrix;
+uniform vec3 vehicle_map_start;
+uniform vec3 vehicle_map_right = vec3(1.0, 0.0, 0.0);
+uniform vec3 vehicle_map_up = vec3(0.0, 0.0, -1.0);
+uniform float vehicle_map_span = 3.0;
+uniform float vehicle_map_texel = 0.02;
+uniform vec3 sun_map_direction = vec3(0.0, -1.0, 0.0);
+uniform float sun_map_reach = 60.0;
+uniform float sun_map_bias = 0.08;
+// the soft shadow: looks round a point for what shades it, and looks to filter its edge; how fast the penumbra widens
+// with the gap to what casts the shade, and its widest (m); per metre of that gap and of depth, how much of the shade the
+// water's own light fills in
+uniform int sun_search_taps = 6;
+uniform int sun_filter_taps = 10;
+uniform float sun_softness = 0.04;
+uniform float sun_penumbra_max = 0.6;
+uniform float sun_fill = 0.03;
+uniform float sun_fill_depth = 0.008;
+// how Godot lights what is on screen, without its sun shadows (linear): the sun's light and the way toward it (above
+// the water, as Godot's sun shines), and the even ambient light
+uniform vec3 sun_direct = vec3(0.0);
+uniform vec3 sun_toward = vec3(0.0, 1.0, 0.0);
+uniform vec3 ambient_light = vec3(0.3);
 
 // the crevices' darkening: how many looks round a point in the depth (0: none), how far (m), and how much darker the
 // most hemmed-in spots get
@@ -57,31 +82,71 @@ float crevice_openness(vec3 view_point, vec3 view_normal, vec2 uv0, vec2 frag, m
 	return 1.0 - closed / float(crevice_taps);
 }
 
-// how much of the sunlight the caustics are made of reaches a point (1 where nothing is in its way, off the map too),
-// from four looks round it in the shadow map, for a soft edge
-float caustic_light(vec3 world, vec3 normal) {
-	if (caustic_map_on < 0.5) {
-		return 1.0;
+// how far along the sunlight the first thing in the sun's way is, at a place in a depth map (its two digits, as written)
+float sun_map_at(sampler2D map, vec2 uv) {
+	vec2 c = floor(textureLod(map, uv, 0.0).rg * 255.0 + 0.5) - 64.0;
+	return (c.r + (c.g + 0.5) / 191.0) / 191.0 * sun_map_reach;
+}
+
+// how much of the sun one depth map lets reach a point under the water, PCSS-like: first a look round it, as far as a
+// penumbra from the surface down could reach, for what is between it and the sun; then, as wide as the gap between the
+// point and that (sharp at a rock's foot, wide under the boat), how much of the light gets past. Each look is compared
+// with where the receiving surface itself is there, by its slope across the light, so a slope does not shade itself.
+// x: the sun's share (1 where nothing is in its way, off the map too), y: m from the point up to what shades it
+vec2 sun_light(sampler2D map, mat4 to_map, vec3 start, vec3 right, vec3 up, float span, float texel, float bias,
+		vec3 world, vec3 normal, float turn) {
+	vec3 p = world + normal * texel * 0.75;
+	vec4 clip = to_map * vec4(p, 1.0);
+	vec2 uv = vec2(0.5 + 0.5 * clip.x, 0.5 - 0.5 * clip.y);
+	vec2 rim = min(uv, 1.0 - uv);
+	if (min(rim.x, rim.y) < 0.0) {
+		return vec2(1.0, 0.0);
 	}
-	// a little off the surface, so it does not shade itself
-	vec3 p = world + normal * caustic_map_texel * 1.5;
-	vec4 clip = caustic_map_matrix * vec4(p, 1.0);
-	vec2 uv = vec2(0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w);
-	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
-		return 1.0;
+	float along = dot(p - start, sun_map_direction);
+	vec3 slope = -normal / min(dot(normal, sun_map_direction), -0.25);
+	// below the surface, and up to 2 m above it, where the boat's cabin is
+	float below = max(water_surface_y + 2.0 - p.y, 0.0) / max(-sun_map_direction.y, 0.2);
+	float search = clamp(below * sun_softness, texel * 1.5, min(sun_penumbra_max, span * 0.25));
+	float blockers = 0.0;
+	float blocker_along = 0.0;
+	for (int i = 0; i < sun_search_taps; i++) {
+		float a = turn + float(i) * 2.39996;
+		vec2 o = vec2(cos(a), sin(a)) * sqrt((float(i) + 0.5) / float(sun_search_taps)) * search;
+		float first = sun_map_at(map, uv + vec2(o.x, -o.y) / span);
+		if (first < along + dot(slope, right * o.x + up * o.y) - bias) {
+			blockers += 1.0;
+			blocker_along += first;
+		}
 	}
-	float along = dot(p - caustic_map_start, caustic_map_direction) - caustic_map_bias;
-	vec2 texel = vec2(1.0) / vec2(textureSize(caustic_map, 0));
+	if (blockers < 0.5) {
+		return vec2(1.0, 0.0);
+	}
+	float gap = max(along - blocker_along / blockers, 0.0);
+	float penumbra = clamp(gap * sun_softness, texel * 0.75, min(sun_penumbra_max, span * 0.25));
 	float lit = 0.0;
-	for (int i = 0; i < 4; i++) {
-		vec2 o = vec2(float(i & 1), float(i >> 1)) * 2.0 - 1.0;
-		vec2 c = texture(caustic_map, uv + o * texel * 1.2).rg;
-		// its two bytes, as written
-		c = floor(c * 255.0 + 0.5);
-		float first = (c.r + c.g / 255.0) / 255.0 * caustic_map_reach;
-		lit += step(along, first);
+	for (int i = 0; i < sun_filter_taps; i++) {
+		float a = turn * 1.618 + float(i) * 2.39996;
+		vec2 o = vec2(cos(a), sin(a)) * sqrt((float(i) + 0.5) / float(sun_filter_taps)) * penumbra;
+		float first = sun_map_at(map, uv + vec2(o.x, -o.y) / span);
+		lit += step(along + dot(slope, right * o.x + up * o.y) - bias, first);
 	}
-	return lit * 0.25;
+	lit /= float(sun_filter_taps);
+	// and none toward the map's rim, where it ends
+	return vec2(mix(1.0, lit, smoothstep(0.0, 0.05, min(rim.x, rim.y))), gap);
+}
+
+// how much of the sun's light is kept at a point: the share that gets there, and what the water between it and what
+// shades it scatters back into the shade (the longer that gap and the deeper, the more); from both maps
+// x: kept, y: the sun's share alone (for the caustics)
+vec2 sun_kept(vec3 world, vec3 normal, vec2 frag) {
+	float turn = fract(52.9829189 * fract(dot(frag, vec2(0.06711056, 0.00583715)))) * 6.2831;
+	vec2 level = sun_light(sun_map, sun_map_matrix, sun_map_start, sun_map_right, sun_map_up, sun_map_span, sun_map_texel,
+			sun_map_bias, world, normal, turn);
+	vec2 vehicle = sun_light(vehicle_map, vehicle_map_matrix, vehicle_map_start, vehicle_map_right, vehicle_map_up,
+			vehicle_map_span, vehicle_map_texel, vehicle_map_texel * 1.5, world, normal, turn);
+	float fill = sun_fill_depth * water_depth_at(world.y);
+	float kept = (1.0 - (1.0 - level.x) * exp(-sun_fill * level.y - fill)) * (1.0 - (1.0 - vehicle.x) * exp(-sun_fill * vehicle.y - fill));
+	return vec2(kept, level.x * vehicle.x);
 }
 
 void vertex() {
@@ -119,20 +184,34 @@ void fragment() {
 		vec3 view_normal = normalize((VIEW_MATRIX * vec4(normal, 0.0)).xyz);
 		openness = crevice_openness(view.xyz, view_normal, SCREEN_UV, FRAGCOORD.xy, PROJECTION_MATRIX, INV_PROJECTION_MATRIX);
 	}
-	// over each 2x2 block of pixels, which the GPU shades together, the average: the noise of the spiral's turn goes
+	// the sun's shade
+	vec2 sun = vec2(1.0);
+	if (sun_map_on > 0.5 && far < 0.5) {
+		sun = sun_kept(world, normal, FRAGCOORD.xy);
+	}
+	// over each 2x2 block of pixels, which the GPU shades together, the average: the noise of the spirals' turn goes
 	vec2 odd = mod(floor(FRAGCOORD.xy), 2.0);
-	openness += dFdx(openness) * (0.5 - odd.x);
-	openness += dFdy(openness) * (0.5 - odd.y);
+	vec3 shades = vec3(openness, sun);
+	shades += dFdx(shades) * (0.5 - odd.x);
+	shades += dFdy(shades) * (0.5 - odd.y);
+	openness = shades.x;
 	if (crevice_taps > 0 && d < 16.0) {
 		surface *= mix(1.0, clamp(openness, 0.0, 1.0), crevice_strength * (1.0 - smoothstep(10.0, 16.0, d)));
 	}
-	// the caustics, on whatever faces the sun, fading with depth, and before they shimmer into a blur in the distance
+	float sunlit = clamp(shades.z, 0.0, 1.0);
+	// Godot lit it with the whole sun: in the shade, take out what of it is not kept, and so with the even light, and
+	// the lamps', left
+	float sun_share = clamp(shades.y, 0.0, 1.0);
+	if (sun_share < 0.999) {
+		vec3 direct = sun_direct * max(dot(normal, sun_toward), 0.0);
+		vec3 rest = ambient_light + water_lamp_light(world);
+		surface *= (rest + direct * sun_share) / (rest + direct + 0.0001);
+	}
+	// the caustics, on whatever faces the sun and is not in its shade, fading with depth, and before they shimmer into
+	// a blur in the distance
 	if (water_caustics > 0.0 && far < 0.5) {
 		float facing = clamp(dot(normal, -water_sun_direction) * 1.4, 0.0, 1.0);
-		float fade = water_caustics * facing * exp(-0.06 * water_depth_at(world.y)) * (1.0 - smoothstep(10.0, 28.0, d));
-		if (fade > 0.002) {
-			fade *= caustic_light(world, normal);
-		}
+		float fade = water_caustics * facing * sunlit * exp(-0.06 * water_depth_at(world.y)) * (1.0 - smoothstep(10.0, 28.0, d));
 		if (fade > 0.002) {
 			float c = water_caustics_at(world, TIME);
 			surface *= 1.0 + fade * (c - 0.25);

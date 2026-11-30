@@ -17,11 +17,15 @@ extends Node
 #   high: 8x8 cells of shafts, 3000 specks, glow level 3 too
 # From medium up the water column pass also darkens the crevices, the gaps between rocks and corals and what is under
 # their overhangs, from the depth around each point (6 looks at medium, 10 at high, within 0.4 m)
-# From medium up the caustics are not drawn where something nearer the sun is in the way (under the boat, rocks, coral
-# overhangs): an orthographic camera looking down along the sunlight in the water draws what it meets first into a
-# small map (scripts/fx/caustic_shadow_map.gdshader) around and ahead of the view, 48 m across, 512 px every half
-# second at medium, 1024 px six times a second at high, and sooner when the view has gone far from it; the water column
-# pass looks the caustics' light up in it.
+# From medium up the sun's shadows under the water are soft, as the water makes them, and the caustics are not drawn in
+# them. Orthographic cameras looking down along the sunlight in the water draw what they meet first into depth maps
+# (scripts/fx/sun_map.gdshader): the level around and ahead of the view, 36 m across, 512 px every half second at
+# medium, 1024 px six times a second at high; the vehicle, which moves, into one of its own, 3 m across, 128 px (256 at
+# high), whenever it has moved (every other frame at most at medium). Both are kept on whole texels as they follow (so
+# shadow edges do not crawl). The water column pass takes the sun's light out of what is in their shade, with a
+# penumbra as wide as the gap between the shade and what casts it (sharp at a rock's foot, wide and soft under the
+# boat), and lighter the longer that gap is, as the water between them scatters light into it. Godot's own (hard) sun
+# shadows are hidden while the view is under the water there, and shown above it and at low.
 # Snell's window (scenery/shaders/underwater.gdshader) shows the sky it paints at low; from medium up, also what is
 # above the water as a small camera at the surface above the view sees it, every other frame at medium (256 px),
 # every frame at high (320 px), only while the view is under the water and looks up enough to see the window.
@@ -37,7 +41,7 @@ const WATER_SHAFTS_SHADER = preload("res://scripts/fx/water_shafts.gdshader")
 const MARINE_SNOW_SHADER = preload("res://scripts/fx/marine_snow.gdshader")
 const LAMP_BEAM_SHADER = preload("res://scripts/fx/lamp_beam.gdshader")
 const HULL_SHADER = preload("res://scripts/fx/hull_underwater.gdshader")
-const CAUSTIC_SHADOW_MAP_SHADER = preload("res://scripts/fx/caustic_shadow_map.gdshader")
+const SUN_MAP_SHADER = preload("res://scripts/fx/sun_map.gdshader")
 
 enum Quality { LOW, MEDIUM, HIGH }
 const QUALITY_SETTING = "bluesim/visuals/quality"
@@ -45,8 +49,12 @@ const QUALITY_SETTING = "bluesim/visuals/quality"
 const FX_LAYER = 1 << 19
 # what stands above the water and shows through Snell's window from below (the boats), as well as on its own layers
 const ABOVE_WATER_LAYER = 1 << 18
-# the quad that writes the caustics' shadow map (only the map's camera draws it, see caustic_shadow_map.gdshader)
-const CAUSTIC_MAP_LAYER = 1 << 17
+# the quad that writes the sun's depth map (only the map's camera draws it, see sun_map.gdshader)
+const SUN_MAP_LAYER = 1 << 17
+# the vehicle's meshes, which the sun's depth map of the level leaves out and its own draws
+const VEHICLE_LAYER = 1 << 16
+# the vehicle's lights, which neither depth map draws
+const LIGHTS_LAYER = 1 << 15
 
 # per metre, what the water takes out of the light on top of the grey fog along a view: red first, then green
 const ABSORPTION = Vector3(0.1, 0.02, 0.0)
@@ -59,13 +67,27 @@ const SCATTER_COLOR = Color(0.05, 0.41, 0.52)
 const SUN_HAZE = 0.6
 # water's refractive index, for the way the sunlight goes once in it
 const WATER_IOR = 1.33
-# the caustics' shadow map: m across, m of reach along the sunlight, m above the surface it starts from, how far the view
-# may go from its middle before it is drawn again, and m from the light's first hit at which a point is in its shade
-const CAUSTIC_MAP_SPAN = 48.0
-const CAUSTIC_MAP_REACH = 40.0
-const CAUSTIC_MAP_ABOVE = 4.0
-const CAUSTIC_MAP_STRAY = 8.0
-const CAUSTIC_MAP_BIAS = 0.12
+# the sun's depth map: m across, m of reach along the sunlight, m above the surface (at its corners) it starts from, and
+# m from the light's first hit at which a point is in its shade (on top of half a texel)
+const SUN_MAP_SPAN = 36.0
+const SUN_MAP_REACH = 60.0
+const SUN_MAP_ABOVE = 4.0
+const SUN_MAP_BIAS = 0.04
+# how far the view may go from the level's map's middle before it is drawn again (m)
+const SUN_MAP_STRAY = 6.0
+# m across the vehicle's map, around the vehicle, and how far it moves (m) or turns (radians) before it is drawn again
+const VEHICLE_MAP_SPAN = 3.0
+const VEHICLE_MAP_MOVE = 0.005
+const VEHICLE_MAP_TURN = 0.005
+# the sun's shadows under the water: how fast their penumbra widens with the gap to what casts them (the tangent of the
+# half angle the sunlight comes from once the water has spread it, the sun's own disc being a tenth of that), the
+# widest it gets (m), and per metre of that gap, and of depth, how much of the shade the water's own light fills in
+const SUN_SOFTNESS = 0.04
+const SUN_PENUMBRA_MAX = 0.6
+const SUN_FILL = 0.03
+const SUN_FILL_DEPTH = 0.008
+# m, how far Godot's sun shadows reach while hidden
+const HIDDEN_SHADOW_DISTANCE = 0.1
 # Snell's window's view of what is above the water: degrees across, and tilted toward the view at most; m above the
 # water
 const SKY_VIEW_FOV = 140.0
@@ -100,15 +122,20 @@ var sky_view: SubViewport
 var sky_camera: Camera3D
 var sky_frame := 0
 var water_materials: Array[ShaderMaterial] = []
-# the caustics' shadow map: its camera's picture, and the frames since it was drawn
-var caustic_map: SubViewport
-var caustic_camera: Camera3D
-var caustic_map_age := 1 << 20
-var caustic_map_center := Vector3.INF
+# the sun's depth maps, the level's and the vehicle's; the frames since the level's was drawn, and where around
+var sun_map: SubViewport
+var vehicle_map: SubViewport
+var sun_map_age := 1 << 20
+var sun_map_center := Vector3.INF
+# where the vehicle was when its map was drawn, and the frames since
+var vehicle_map_pose := Transform3D(Basis(), Vector3.INF)
+var vehicle_map_age := 0
 # the way the sunlight goes in the water
 var sun_down := Vector3.DOWN
-# the level's suns and their colours as the level set them, and the environment's ambient light
+# the level's suns and their colours as the level set them, their shadows' opacity and reach while hidden, and the
+# environment's ambient light
 var suns := {}
+var sun_shadows := {}
 # the level's own caustics, which the water column pass's replace
 var level_caustics: Array[ShaderMaterial] = []
 var ambient_color: Color
@@ -159,7 +186,8 @@ func _ready():
 		camera.add_child(shafts)
 	if quality >= Quality.MEDIUM:
 		_make_sky_view(320 if quality == Quality.HIGH else 256)
-		_make_caustic_map(1024 if quality == Quality.HIGH else 512)
+		_make_sun_maps(1024 if quality == Quality.HIGH else 512, 256 if quality == Quality.HIGH else 128)
+		_keep_vehicle_apart()
 	snow = _snow([600, 1500, 3000][quality])
 	camera.add_child(snow)
 	for lamp in camera.get_parent().get_children():
@@ -359,73 +387,175 @@ func _process(_delta):
 	_set_optics()
 	if sky_view:
 		_update_sky_view()
-	if caustic_map:
-		_update_caustic_map()
+	if sun_map:
+		_update_sun_maps()
 
 
-# an orthographic camera looking down along the sunlight in the water, over a quad that writes how far along it the
-# first thing it meets is; everything but BlueSim's own effects. It draws the level as it is lit, which it does not
-# need, so it draws seldom
-func _make_caustic_map(size: int):
-	caustic_map = SubViewport.new()
-	caustic_map.name = "CausticShadowMap"
-	caustic_map.size = Vector2i(size, size)
-	caustic_map.msaa_3d = Viewport.MSAA_DISABLED
-	caustic_map.positional_shadow_atlas_size = 0
-	caustic_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
-	caustic_camera = Camera3D.new()
-	caustic_camera.projection = Camera3D.PROJECTION_ORTHOGONAL
-	caustic_camera.size = CAUSTIC_MAP_SPAN
-	caustic_camera.near = 0.0
-	caustic_camera.far = CAUSTIC_MAP_REACH
-	caustic_camera.cull_mask = ((1 << 20) - 1) & ~FX_LAYER & ~ABOVE_WATER_LAYER
+# Godot's own sun shadows, hidden while the view is under the water and the pass draws the sun's shadows: not off (the
+# compatibility renderer lights a sun without shadows in another pass, and the scene comes out darker), but clear, and
+# drawn over a few cm only, which leaves almost nothing in their pass
+func _hide_sun_shadows(hide: bool):
+	for sun in suns:
+		if not is_instance_valid(sun) or not sun.shadow_enabled or (sun.shadow_opacity == 0.0) == hide:
+			continue
+		if hide:
+			sun_shadows[sun] = [sun.shadow_opacity, sun.directional_shadow_max_distance]
+			sun.shadow_opacity = 0.0
+			sun.directional_shadow_max_distance = HIDDEN_SHADOW_DISTANCE
+		else:
+			sun.shadow_opacity = sun_shadows[sun][0]
+			sun.directional_shadow_max_distance = sun_shadows[sun][1]
+
+
+# an orthographic camera looking down along the sunlight in the water, span m across, over a quad that writes how far
+# along it the first thing it meets is (the layers it draws are its own, which the quad needs to know it)
+func _make_depth_map(map_name: String, size: int, span: float, layers: int) -> SubViewport:
+	var map = SubViewport.new()
+	map.name = map_name
+	map.size = Vector2i(size, size)
+	map.msaa_3d = Viewport.MSAA_DISABLED
+	map.positional_shadow_atlas_size = 0
+	map.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	var eye = Camera3D.new()
+	eye.projection = Camera3D.PROJECTION_ORTHOGONAL
+	eye.size = span
+	eye.near = 0.0
+	eye.far = SUN_MAP_REACH
+	eye.cull_mask = layers
 	var env = Environment.new()
 	env.background_mode = Environment.BG_CLEAR_COLOR
 	env.tonemap_mode = Environment.TONE_MAPPER_LINEAR
-	caustic_camera.environment = env
-	caustic_map.add_child(caustic_camera)
-	var quad = _screen_quad(CAUSTIC_SHADOW_MAP_SHADER, RenderingServer.MATERIAL_RENDER_PRIORITY_MAX)
-	quad.layers = CAUSTIC_MAP_LAYER
-	quad.material_override.set_shader_parameter("map_layers", caustic_camera.cull_mask)
-	quad.material_override.set_shader_parameter("map_far", CAUSTIC_MAP_REACH)
-	caustic_camera.add_child(quad)
-	add_child(caustic_map)
+	eye.environment = env
+	map.add_child(eye)
+	var quad = _screen_quad(SUN_MAP_SHADER, RenderingServer.MATERIAL_RENDER_PRIORITY_MAX)
+	quad.layers = SUN_MAP_LAYER
+	quad.material_override.set_shader_parameter("map_layers", layers)
+	quad.material_override.set_shader_parameter("map_far", SUN_MAP_REACH)
+	eye.add_child(quad)
+	add_child(map)
+	return map
+
+
+# the sun's two depth maps: the level's, all of it but the vehicle, and the vehicle's, which moves
+func _make_sun_maps(size: int, vehicle_size: int):
+	sun_map = _make_depth_map("SunDepthMap", size, SUN_MAP_SPAN,
+			((1 << 20) - 1) & ~FX_LAYER & ~ABOVE_WATER_LAYER & ~VEHICLE_LAYER & ~LIGHTS_LAYER)
+	vehicle_map = _make_depth_map("VehicleSunDepthMap", vehicle_size, VEHICLE_MAP_SPAN, VEHICLE_LAYER | SUN_MAP_LAYER)
 	var column: ShaderMaterial = water_column.material_override
-	column.set_shader_parameter("caustic_map", caustic_map.get_texture())
-	column.set_shader_parameter("caustic_map_on", 0.0)
+	column.set_shader_parameter("sun_map", sun_map.get_texture())
+	column.set_shader_parameter("vehicle_map", vehicle_map.get_texture())
+	column.set_shader_parameter("sun_map_on", 0.0)
+	column.set_shader_parameter("sun_search_taps", 8 if quality == Quality.HIGH else 6)
+	column.set_shader_parameter("sun_filter_taps", 16 if quality == Quality.HIGH else 10)
+	column.set_shader_parameter("sun_map_reach", SUN_MAP_REACH)
+	column.set_shader_parameter("sun_softness", SUN_SOFTNESS)
+	column.set_shader_parameter("sun_penumbra_max", SUN_PENUMBRA_MAX)
+	column.set_shader_parameter("sun_fill", SUN_FILL)
+	column.set_shader_parameter("sun_fill_depth", SUN_FILL_DEPTH)
 
 
-func _update_caustic_map():
+# the vehicle is drawn into its own map, every frame, and not into the level's, which is drawn seldom: its meshes on
+# their own layer rather than the first, which every camera that shows them draws too
+func _keep_vehicle_apart():
+	var vehicle = camera.get_parent()
+	for shown in vehicle.find_children("*", "VisualInstance3D", true, false):
+		_to_vehicle_layer(shown)
+	# what it shows only at times (its lamps' glow)
+	vehicle.child_entered_tree.connect(_to_vehicle_layer)
+
+
+# a mesh of the vehicle onto its own layer; a light (its lamps) onto one neither depth map draws: a light that casts
+# shadows breaks the picture of a camera whose viewport has no room for them, and they light nothing a map needs
+func _to_vehicle_layer(shown: Node):
+	if shown is Light3D:
+		shown.layers = LIGHTS_LAYER
+	elif shown is GeometryInstance3D and shown.layers & 1:
+		shown.layers = (shown.layers & ~1) | VEHICLE_LAYER
+
+
+# a depth map's camera, from above the water down along the sunlight to center, on a whole number of its texels across
+# the light (a map shifted by part of a texel would rasterise every edge a little differently, and they would crawl);
+# and where the water column pass finds it (uniforms named prefix + "_matrix" and so on)
+func _aim_depth_map(map: SubViewport, center: Vector3, down: Vector3, prefix: String):
+	var eye: Camera3D = map.get_child(0)
+	# its near plane is square to the slanting light, so lower toward the sun's side: high enough that at the map's
+	# corners too it is above the water and what stands out of it (it would cut them away, and what is under them would
+	# be taken for what shades it)
+	var rise = eye.size * 0.7072 * Vector2(down.x, down.z).length() / -down.y
+	var start = center - down * ((Globals.surface_altitude + SUN_MAP_ABOVE + rise - center.y) / -down.y)
+	var side = Vector3.RIGHT if abs(down.x) < 0.9 else Vector3.FORWARD
+	var basis = Basis.looking_at(down, side.cross(down).normalized())
+	var texel = eye.size / map.size.x
+	var across = Vector2(start.dot(basis.x), start.dot(basis.y))
+	var snapped = (across / texel).round() * texel
+	start += basis.x * (snapped.x - across.x) + basis.y * (snapped.y - across.y)
+	eye.global_transform = Transform3D(basis, start)
+	map.render_target_update_mode = SubViewport.UPDATE_ONCE
+	var column: ShaderMaterial = water_column.material_override
+	column.set_shader_parameter(prefix + "_matrix", eye.get_camera_projection() * Projection(eye.global_transform.affine_inverse()))
+	column.set_shader_parameter(prefix + "_start", start)
+	column.set_shader_parameter(prefix + "_right", basis.x)
+	column.set_shader_parameter(prefix + "_up", basis.y)
+	column.set_shader_parameter(prefix + "_span", eye.size)
+	column.set_shader_parameter(prefix + "_texel", texel)
+
+
+# while the view is under the water: the level's map around and ahead of it, drawn again every half second at medium
+# (a sixth at high) or once the view has gone far from its middle; the vehicle's around the vehicle
+func _update_sun_maps():
 	var view = camera.get_viewport()
 	var eye = view.get_camera_3d() if view else null
-	if eye == null or eye.global_position.y > Globals.surface_altitude:
-		caustic_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
-		return
-	caustic_map_age += 1
-	var ahead = -eye.global_basis.z
-	var center = eye.global_position + Vector3(ahead.x, 0.0, ahead.z).normalized() * CAUSTIC_MAP_SPAN / 6.0
-	var every = 10 if quality == Quality.HIGH else 30
-	var stray = Vector2(center.x - caustic_map_center.x, center.z - caustic_map_center.z).length() if caustic_map_center.is_finite() else INF
-	if caustic_map_age < every and stray < CAUSTIC_MAP_STRAY:
-		caustic_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
-		return
-	caustic_map_age = 0
-	caustic_map_center = center
-	# from above the water (and the boat), down along the sunlight to the middle of the map at the view's depth
-	var down = sun_down if sun_down.y < -0.2 else Vector3.DOWN
-	var start = center - down * ((Globals.surface_altitude + CAUSTIC_MAP_ABOVE - center.y) / -down.y)
-	var side = Vector3.RIGHT if abs(down.x) < 0.9 else Vector3.FORWARD
-	caustic_camera.global_transform = Transform3D(Basis.looking_at(down, side.cross(down).normalized()), start)
-	caustic_map.render_target_update_mode = SubViewport.UPDATE_ONCE
+	var under = eye != null and eye.global_position.y < Globals.surface_altitude
+	_hide_sun_shadows(under)
 	var column: ShaderMaterial = water_column.material_override
-	var to_map = caustic_camera.get_camera_projection() * Projection(caustic_camera.global_transform.affine_inverse())
-	column.set_shader_parameter("caustic_map_matrix", to_map)
-	column.set_shader_parameter("caustic_map_start", start)
-	column.set_shader_parameter("caustic_map_direction", down)
-	column.set_shader_parameter("caustic_map_reach", CAUSTIC_MAP_REACH)
-	column.set_shader_parameter("caustic_map_texel", CAUSTIC_MAP_SPAN / caustic_map.size.x)
-	column.set_shader_parameter("caustic_map_bias", CAUSTIC_MAP_BIAS)
-	column.set_shader_parameter("caustic_map_on", 1.0)
+	if not under:
+		sun_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		vehicle_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		sun_map_age = 1 << 20
+		vehicle_map_pose.origin = Vector3.INF
+		column.set_shader_parameter("sun_map_on", 0.0)
+		return
+	var down = sun_down if sun_down.y < -0.2 else Vector3.DOWN
+	var ahead = -eye.global_basis.z
+	var flat = Vector3(ahead.x, 0.0, ahead.z)
+	var center = eye.global_position + (flat.normalized() * SUN_MAP_SPAN / 6.0 if flat.length() > 0.01 else Vector3.ZERO)
+	sun_map_age += 1
+	var stray = Vector2(center.x - sun_map_center.x, center.z - sun_map_center.z).length()
+	if sun_map_age >= (10 if quality == Quality.HIGH else 30) or stray > SUN_MAP_STRAY:
+		sun_map_age = 0
+		sun_map_center = center
+		_aim_depth_map(sun_map, center, down, "sun_map")
+		column.set_shader_parameter("sun_map_bias", SUN_MAP_BIAS + SUN_MAP_SPAN / sun_map.size.x * 0.5)
+	else:
+		sun_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	# the vehicle's, as soon as it has moved or turned a little (at medium, every other frame at most); while it holds
+	# still, as it was
+	var vehicle: Node3D = camera.get_parent()
+	var moved = vehicle.global_transform.origin.distance_to(vehicle_map_pose.origin) > VEHICLE_MAP_MOVE \
+			or vehicle.global_basis.get_rotation_quaternion().angle_to(vehicle_map_pose.basis.get_rotation_quaternion()) > VEHICLE_MAP_TURN
+	vehicle_map_age += 1
+	if (moved or sun_map_age == 0) and (quality == Quality.HIGH or vehicle_map_age >= 2):
+		vehicle_map_age = 0
+		vehicle_map_pose = vehicle.global_transform
+		_aim_depth_map(vehicle_map, vehicle.global_position, down, "vehicle_map")
+	else:
+		vehicle_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	column.set_shader_parameter("sun_map_direction", down)
+	# the light the pass takes out where the sun is shaded, and what stays (linear, as Godot lights with them)
+	var direct = Vector3.ZERO
+	var toward = Vector3.UP
+	for sun in suns:
+		if is_instance_valid(sun) and sun.is_visible_in_tree():
+			var c = suns[sun].srgb_to_linear() * sun.light_energy
+			direct = Vector3(c.r, c.g, c.b)
+			toward = sun.global_basis.z
+			break
+	# a light of energy 1 lights a surface facing it pi times as much as an ambient light of energy 1 does
+	var ambient = underwater_environment.ambient_light_color.srgb_to_linear() * underwater_environment.ambient_light_energy / PI
+	column.set_shader_parameter("sun_direct", direct)
+	column.set_shader_parameter("sun_toward", toward)
+	column.set_shader_parameter("ambient_light", Vector3(ambient.r, ambient.g, ambient.b))
+	column.set_shader_parameter("sun_map_on", 1.0)
 
 
 # a camera just above the water, looking up, that draws only what stands above it (ABOVE_WATER_LAYER) over a clear
