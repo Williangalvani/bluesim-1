@@ -10,7 +10,7 @@ extends Node
 # Quality: low | medium | high, from the `quality=` user argument, else the web page's ?quality=, else the project
 # setting bluesim/visuals/quality, else (auto) medium on the web and high on the desktop.
 #   low: the environment alone, its light dimmed and tinted by the camera's depth; 600 specks of marine snow
-#     (scripts/fx/marine_snow.gdshader)
+#     (scripts/fx/marine_snow.gdshader); Godot's sun shadows a little blurred and lighter
 #   medium: + soft bloom (the environment's glow, levels 4-6), the water column pass (scripts/fx/water_column.gdshader), colour lost per pixel with distance and depth,
 #     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone);
 #     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells; 1500 specks of snow
@@ -91,6 +91,10 @@ const SUN_FILL_DEPTH = 0.008
 # the small things' contact shadows, up close: looks along the light at medium and at high (0: none)
 const CONTACT_TAPS_MEDIUM = 6
 const CONTACT_TAPS_HIGH = 8
+# at low, Godot's own sun shadows, which have no penumbra that widens: blurred all alike, and lightened, as the water's
+# light fills them in (this much of the sun kept in them)
+const LOW_SHADOW_BLUR = 2.5
+const LOW_SHADOW_OPACITY = 0.75
 # m, how far Godot's sun shadows reach while hidden
 const HIDDEN_SHADOW_DISTANCE = 0.1
 # Snell's window's view of what is above the water: degrees across, and tilted toward the view at most; m above the
@@ -333,6 +337,9 @@ static func _fx_mesh(vertices, uv, uv2, indices, shader: Shader) -> MeshInstance
 func _find_suns():
 	for sun in get_tree().root.find_children("*", "DirectionalLight3D", true, false):
 		suns[sun] = sun.light_color
+		if quality == Quality.LOW:
+			sun.shadow_blur = LOW_SHADOW_BLUR
+			sun.shadow_opacity = LOW_SHADOW_OPACITY
 	for boat in get_tree().get_nodes_in_group("boats"):
 		_shade_hull(boat, quality)
 		for shown in boat.find_children("*", "VisualInstance3D", true, false):
