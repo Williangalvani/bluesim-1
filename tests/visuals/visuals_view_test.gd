@@ -2,14 +2,18 @@ extends Node
 ## Test harness (not part of the game): the reef level with the ROV held still, screenshots from the ROV camera and from a
 ## free camera behind it at fixed poses (shallow, mid depth, at the reef, over the seabed, looking up at the surface, above
 ## the water looking down, the ROV lights in a darker spot, looking up at the support boat from beside it, close to
-## the coral's gaps and overhangs, and down at the boat's shadow on the sand), then the average frame time over a few
+## the coral's gaps and overhangs, and down at the boat's shadow on the sand), shots of shadows (the boat's on the sand
+## from beside it and from far off, the ROV's from a free camera above it, under rock overhangs, the lamps at depth), the
+## sky through Snell's window from just under the surface and the sky above the water, a short sequence of consecutive
+## frames while the camera glides over shadows (for the shimmer of shadow edges), then the average frame time over a few
 ## seconds at one pose. Prints VISUALS lines (`VISUALS shot NAME ...` once each image is on screen, `VISUALS fps=...`).
 ## For repeatable images run it with `--fixed-fps 60`, so the shaders' TIME and the particles advance by the same step
 ## every frame, and every pose waits a fixed number of frames.
 ## Args after `--`: out=DIR (default user://visuals; native only, the web driver takes its own screenshots), hold=S (stop
 ## drawing and wait S real seconds after each shot, for screenshots taken by a web driver), only=NAME[,NAME] (just
 ## those poses), freeenv=world (the free camera shows the level's WorldEnvironment, like BlueSim's third-person camera,
-## instead of the ROV camera's environment), nofps (skip the frame time measurement), fps_s=S (measure for S s, default 3).
+## instead of the ROV camera's environment), nofps (skip the frame time measurement), fps_s=S (measure for S s, default 3),
+## glide=N (frames in the shimmer sequence, default 36; 0 skips it).
 var rov: RigidBody3D
 var cam: Camera3D
 var ext: Camera3D
@@ -20,6 +24,8 @@ var only: PackedStringArray = []
 var free_world_env := false
 var measure_fps := true
 var fps_s := 3.0
+var glide_frames := 36
+var gliding := false
 var hold: Transform3D
 var holding := false
 var cam_offset: Vector3
@@ -43,11 +49,13 @@ func _enter_tree():
 		if a == "freeenv=world": free_world_env = true
 		if a == "nofps": measure_fps = false
 		if a.begins_with("fps_s="): fps_s = float(a.substr(6))
+		if a.begins_with("glide="): glide_frames = int(a.substr(6))
 	if not web:
 		DirAccess.make_dir_recursive_absolute(out)
 
 
 func _ready():
+	process_priority = 1000
 	var base = load("res://levels/baselevel.tscn").instantiate()
 	add_child(base)
 	await get_tree().process_frame
@@ -84,7 +92,19 @@ func _describe():
 	print("VISUALS root_viewport_camera=%s disable_3d=%s" % [root_cam.get_path() if root_cam else "none", get_viewport().disable_3d])
 	for l in get_tree().root.find_children("*", "Light3D", true, false):
 		if l.is_visible_in_tree():
-			print("VISUALS light %s %s energy=%.3f shadow=%s" % [l.name, l.get_class(), l.light_energy, l.shadow_enabled])
+			print("VISUALS light %s %s energy=%.3f shadow=%s bias=%.3f normal_bias=%.2f blur=%.2f opacity=%.2f size=%.3f" % [l.name,
+				l.get_class(), l.light_energy, l.shadow_enabled, l.shadow_bias, l.shadow_normal_bias, l.shadow_blur, l.shadow_opacity,
+				l.light_size if not l is DirectionalLight3D else l.light_angular_distance])
+		if l is DirectionalLight3D and l.is_visible_in_tree():
+			print("VISUALS sun %s dir=%s mode=%d max_distance=%.1f splits=%.2f/%.2f/%.2f blend=%s fade=%.2f pancake=%.1f" % [l.name,
+				-l.global_basis.z, l.directional_shadow_mode, l.directional_shadow_max_distance, l.directional_shadow_split_1,
+				l.directional_shadow_split_2, l.directional_shadow_split_3, l.directional_shadow_blend_splits,
+				l.directional_shadow_fade_start, l.directional_shadow_pancake_size])
+	var s = "rendering/lights_and_shadows/"
+	print("VISUALS shadow_settings directional_size=%s soft_directional=%s positional_soft=%s atlas=%s 16bits=%s" % [
+		ProjectSettings.get_setting(s + "directional_shadow/size"), ProjectSettings.get_setting(s + "directional_shadow/soft_shadow_filter_quality"),
+		ProjectSettings.get_setting(s + "positional_shadow/soft_shadow_filter_quality"), ProjectSettings.get_setting(s + "positional_shadow/atlas_size"),
+		ProjectSettings.get_setting(s + "directional_shadow/16_bits")])
 
 
 # the ROV camera at pos, looking along yaw (degrees, 0 = +x, 90 = -z) and pitch (degrees, up positive)
@@ -107,6 +127,14 @@ func _free_behind():
 	flat = flat.normalized() if flat.length() > 0.1 else Vector3(1, 0, 0)
 	ext.global_position = cam.global_position - flat * 2.5 + Vector3(0, 0.8, 0)
 	ext.look_at(cam.global_position + fwd * 6.0, Vector3.UP if abs(fwd.y) < 0.95 else flat)
+	ext.environment = null if free_world_env else cam.environment
+	ext.current = true
+
+
+# the free camera at `at`, looking at `target` (world)
+func _free_at(at: Vector3, target: Vector3):
+	ext.global_position = at
+	ext.look_at(target, Vector3.UP)
 	ext.environment = null if free_world_env else cam.environment
 	ext.current = true
 
@@ -144,22 +172,27 @@ func _shot(name: String, frames: int):
 	if hold_s > 0:
 		# keep this image on the canvas while the driver takes its screenshot
 		RenderingServer.render_loop_enabled = false
-	print("VISUALS shot ", name, " file=", "" if web else p, " frame=%d cam=%s cam_y=%.3f depth=%.3f" % [Engine.get_process_frames(), c.name,
-		c.global_position.y, Globals.surface_altitude - c.global_position.y])
+	print("VISUALS shot ", name, " file=", "" if web else p, " frame=%d cam=%s cam_y=%.3f depth=%.3f at=%s" % [Engine.get_process_frames(), c.name,
+		c.global_position.y, Globals.surface_altitude - c.global_position.y, c.global_position])
 	if hold_s > 0:
 		var t = Time.get_ticks_msec() + int(hold_s * 1000)
 		while Time.get_ticks_msec() < t: await get_tree().process_frame
 		RenderingServer.render_loop_enabled = true
 
 
-func _pose(name: String, pos: Vector3, yaw: float, pitch: float, settle := SETTLE_FRAMES):
+# free_from/free_to: where the free camera is and what it looks at, relative to the ROV camera (world axes); by default
+# behind and above it (_free_behind)
+func _pose(name: String, pos: Vector3, yaw: float, pitch: float, settle := SETTLE_FRAMES, free_from := Vector3.INF, free_to := Vector3.ZERO):
 	if only.size() and not name in only:
 		return
 	_place(name, pos, yaw, pitch)
 	await get_tree().physics_frame
 	_restart_particles()
 	await _shot("rov_" + name, settle)
-	_free_behind()
+	if free_from.is_finite():
+		_free_at(pos + free_from, pos + free_to)
+	else:
+		_free_behind()
 	await _shot("free_" + name, FREE_FRAMES)
 
 
@@ -199,12 +232,58 @@ func _run():
 	await _pose("crevice", CREVICE, CREVICE_YAW, -22)
 	# 2.5 m over the sand beside the boat, down at the shadow the boat casts on it
 	await _pose("seabed_hull", Vector3(-5.5, -1.0, 2.5), 130, -28)
+	# shadows. The sun comes down from +x+z; in the water it goes (-0.15, -0.94, -0.32), so a shadow lies 0.17 m toward
+	# -x and 0.34 m toward -z per metre its caster is above the sand. The boat's shadow on the sand from beside it, low,
+	# with the shadow's sides at a few metres; the free camera high above, the whole shadow at once
+	await _pose("boat_shadow", Vector3(-4.0, -2.4, -0.2), 172, -18, SETTLE_FRAMES, Vector3(2.0, 3.0, 4.0), Vector3(-6.0, -1.8, -2.5))
+	# the ROV 1.2 m over the open sand past the work pad; the free camera up and to the sun's side, down at it and its
+	# shadow
+	await _pose("rov_shadow", Vector3(4.0, -2.9, 5.5), 200, -20, SETTLE_FRAMES, Vector3(1.6, 1.5, 2.2), Vector3(-0.2, -1.1, -0.4))
+	# a metre over the reef's ridge, at the flat rocks stacked on it and the shade under their overhangs
+	await _pose("overhang", Vector3(-3.2, -2.0, -6.8), 90, -10, SETTLE_FRAMES, Vector3(1.8, 0.6, 0.2), Vector3(-0.2, -0.4, -2.2))
+	# level over the sand, toward the boat's shadow 15 m off, in the haze
+	await _pose("far_haze", Vector3(1.7, -3.0, -1.1), 155, -4)
+	# the lamps, 7 m down a metre from the coral heads; the free camera beside them, at the shadows they cast
+	_lights(true)
+	await _pose("lamp_deep", Vector3(-1.8, -3.1, -4.6), 160, -18, SETTLE_FRAMES, Vector3(1.8, 0.6, 0.6), Vector3(-1.8, -1.0, -1.0))
+	_lights(false)
+	# the sky through Snell's window from 0.4 m under the surface, 35 degrees up toward the boat (the free camera a little
+	# deeper, behind); then the camera out of the water, 0.5 m above it, the same way 15 degrees up: the sky above it
+	await _pose("sky_lookup", Vector3(-3.0, s - 0.4, 3.5), 170, 35, SETTLE_FRAMES, Vector3(1.5, -0.5, 1.5), Vector3(-3.0, 1.2, -1.0))
+	if not only.size() or "sky_above" in only:
+		await _pose("sky_above", Vector3(-3.0, s + 0.5, 3.5), 170, 15, 480)
+	if glide_frames > 0 and (not only.size() or "glide" in only):
+		await _glide()
 	if measure_fps:
 		await _fps()
 
 
+# the ROV camera gliding 2 cm a frame and turning a little, 1.7 m over the sand by the boat's shadow, with grass
+# round it, one shot every frame, without the caustics (which change everything they light every frame): from one frame
+# to the next the motion changes the picture smoothly, so whatever in the shadows pops or crawls on its own (a shadow
+# map drawn again, a little shifted) stands out in the difference of the differences
+func _glide():
+	var start = Vector3(-4.2, -2.2, -0.5)
+	gliding = true
+	_place("glide", start, 175, -30)
+	await get_tree().physics_frame
+	_restart_particles()
+	await _wait(SETTLE_FRAMES)
+	for i in glide_frames:
+		_place("glide_%02d" % i, start + Vector3(-0.02 * i, 0, -0.012 * i), 175 + 0.1 * i, -30)
+		await _shot("rov_glide_%02d" % i, 1)
+	gliding = false
+
+
+# after everything else (the underwater look sets the water's uniforms every frame)
+func _process(_delta):
+	if gliding:
+		RenderingServer.global_shader_parameter_set("water_caustics", 0.0)
+
+
 # average frame time over fps_s seconds of free rendering at the mid-depth ROV pose (without vsync natively; the
-# browser paces frames itself), then the same with the root viewport's own 3D render off, which the ROV view covers
+# browser paces frames itself), then the same with the root viewport's own 3D render off, which the ROV view covers,
+# then with the ROV moving
 func _fps():
 	_place("fps", Vector3(-4, Globals.surface_altitude - 4.0, -6), 35, 0)
 	await _wait(60)
@@ -220,14 +299,23 @@ func _fps():
 	r = await _measure()
 	print("VISUALS fps_noroot3d=%.1f frame_ms=%.2f frames=%d seconds=%.2f (diagnostic: root viewport 3D off)" % [r[0], r[1], r[2], r[3]])
 	root_vp.disable_3d = was
+	await _wait(10)
+	r = await _measure(true)
+	print("VISUALS fps_moving=%.1f frame_ms=%.2f frames=%d seconds=%.2f (the ROV moving 1 cm a frame)" % [r[0], r[1], r[2], r[3]])
 	if not web: DisplayServer.window_set_vsync_mode(vsync)
 
 
-func _measure() -> Array:
+# move: the ROV goes 1 cm a frame, to and fro, as what follows it (its shadow) is drawn again when it moves
+func _measure(move := false) -> Array:
 	var t0 = Time.get_ticks_usec()
 	var n = 0
+	var from = hold
 	while Time.get_ticks_usec() - t0 < int(fps_s * 1e6):
+		if move:
+			hold = from.translated(Vector3(0.01 * pingpong(n, 100), 0, 0))
+			rov.global_transform = hold
 		await get_tree().process_frame
 		n += 1
+	hold = from
 	var dt = (Time.get_ticks_usec() - t0) / 1e6
 	return [n / dt, 1000.0 * dt / n, n, dt]
