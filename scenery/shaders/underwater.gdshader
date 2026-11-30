@@ -72,6 +72,13 @@ uniform sampler2DArray caustic_sampler : hint_default_black;			// Caustic sample
 uniform sampler2D sky_view : hint_default_transparent, filter_linear, repeat_disable;
 uniform mat4 sky_view_matrix;
 uniform float sky_view_on = 0.0;
+// BlueSim: the sky above the water, which Snell's window shows: the colours (linear) and curve of the sky the camera
+// sees out of the water (scripts/camera_waterline.gd, make_surface_environment), and what the underwater camera's
+// tonemapping needs so that it shows that sky's colour and not a washed-out one (scripts/fx/underwater_look.gd sets them)
+uniform vec3 sky_top = vec3(0.0513, 0.214, 0.6867);
+uniform vec3 sky_horizon = vec3(0.4799, 0.6422, 0.7874);
+uniform float sky_curve = 0.15;
+uniform vec3 sky_gain = vec3(1.0);
 
 // Vertex -> Fragment:
 varying float 	vertex_height;									// Height of the water surface
@@ -167,12 +174,15 @@ void fragment()
 		float sin_t = 1.33 * sqrt(max(1.0 - cos_i * cos_i, 0.0));
 		float cos_t = sqrt(max(1.0 - sin_t * sin_t, 0.0));
 		float transmitted = (1.0 - (0.02 + 0.98 * pow(1.0 - cos_t, 5.0))) * smoothstep(1.0, 0.97, sin_t);
-		// the sky: pale at the horizon, deeper blue overhead, and the sun's disc and glare where it is in the air
+		// the sky, as the camera sees it out of the water (its procedural sky: pale at the horizon, blue overhead, as
+		// bright), and the sun's disc and glare where it is in the air
 		vec3 to_sun_water = -water_sun_direction;
 		vec2 sun_across = to_sun_water.xz * 1.33;
 		vec3 to_sun = vec3(sun_across.x, sqrt(max(1.0 - dot(sun_across, sun_across), 0.0)), sun_across.y);
 		vec3 sky_dir = normalize(through + vec3(0.0, 0.001, 0.0));
-		vec3 sky = mix(vec3(0.7, 0.85, 0.95), vec3(0.22, 0.48, 0.88), sqrt(max(sky_dir.y, 0.0))) * 2.0;
+		// as the procedural sky does: the top's colour but near the horizon (0 there, 1 overhead)
+		float elevation = 1.0 - acos(clamp(sky_dir.y, 0.0, 1.0)) / (PI * 0.5);
+		vec3 sky = mix(sky_horizon, sky_top, clamp(1.0 - pow(1.0 - elevation, 1.0 / sky_curve), 0.0, 1.0)) * sky_gain;
 		float sun_dot = max(dot(sky_dir, to_sun), 0.0);
 		sky += vec3(1.0, 0.95, 0.85) * (8.0 * pow(sun_dot, 400.0) + 0.8 * pow(sun_dot, 12.0));
 		// what stands above the water, where the view through the window meets it: seen from the camera at the surface,

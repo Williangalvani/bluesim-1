@@ -98,6 +98,11 @@ const LOW_SHADOW_BLUR = 2.5
 const LOW_SHADOW_OPACITY = 0.75
 # m, how far Godot's sun shadows reach while hidden
 const HIDDEN_SHADOW_DISTANCE = 0.1
+# the sky in Snell's window, by colour: the underwater camera tonemaps with AgX, which shows a saturated sky blue paler
+# and greener than the surface camera's linear tonemapping shows it; these make it come out as the sky above the water
+# does (measured through each renderer's pipeline, quality low to high: the sky's top colour displays as above the water)
+const WINDOW_SKY_GAIN_COMPATIBILITY = Vector3(0.544, 0.530, 1.523)
+const WINDOW_SKY_GAIN = Vector3(1.043, 0.681, 1.145)
 # Snell's window's view of what is above the water: degrees across, and tilted toward the view at most; m above the
 # water
 const SKY_VIEW_FOV = 140.0
@@ -358,6 +363,16 @@ func _find_suns():
 		if material is ShaderMaterial and material.shader and material.shader.resource_path.ends_with("underwater.gdshader") \
 				and not material in water_materials:
 			water_materials.append(material)
+	# the sky in Snell's window is the sky above the water, as blue as the camera sees it out of the water
+	var above_sky = surface_environment.sky.sky_material as ProceduralSkyMaterial
+	if above_sky:
+		var top = above_sky.sky_top_color.srgb_to_linear() * above_sky.sky_energy_multiplier
+		var horizon = above_sky.sky_horizon_color.srgb_to_linear() * above_sky.sky_energy_multiplier
+		_set_water("sky_top", Vector3(top.r, top.g, top.b))
+		_set_water("sky_horizon", Vector3(horizon.r, horizon.g, horizon.b))
+		_set_water("sky_curve", above_sky.sky_curve)
+		_set_water("sky_gain", WINDOW_SKY_GAIN_COMPATIBILITY if RenderingServer.get_current_rendering_method() == "gl_compatibility" \
+				else WINDOW_SKY_GAIN)
 	if sky_view:
 		_set_water("sky_view", sky_view.get_texture())
 	if quality >= Quality.MEDIUM:
