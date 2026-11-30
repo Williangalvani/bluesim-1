@@ -135,6 +135,43 @@ vec2 sun_light(sampler2D map, mat4 to_map, vec3 start, vec3 right, vec3 up, floa
 	return vec2(mix(1.0, lit, smoothstep(0.0, 0.05, min(rim.x, rim.y))), gap);
 }
 
+// the contact shadows: how many looks along the light (0: none), how far (m), and how thick what is in front of the
+// light at most is taken to be (m)
+uniform int contact_taps = 0;
+uniform float contact_length = 0.3;
+uniform float contact_thickness = 0.12;
+// how much of the sun they take, at most (some of it gets round so small a thing)
+uniform float contact_strength = 0.8;
+
+// whether what is small and near shades a point from the sun (a blade of grass on the sand, a pebble, the ROV's skids),
+// which the depth maps' texels are too coarse to: a few looks in the depth picture, from the point toward the sun,
+// for something in front of the ray, but not by more than it would be thick. 1: lit, 0: shaded
+float contact_light(vec3 view_point, vec3 view_normal, vec3 toward, mat4 projection, mat4 inv_projection) {
+	vec3 from = view_point + view_normal * 0.02;
+	float shaded = 0.0;
+	for (int i = 0; i < contact_taps; i++) {
+		vec3 q = from + toward * contact_length * (float(i) + 1.0) / float(contact_taps);
+		vec4 clip = projection * vec4(q, 1.0);
+		vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+		if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+			break;
+		}
+		float depth = textureLod(depth_texture, uv, 0.0).r;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+		vec3 ndc = vec3(uv, depth) * 2.0 - 1.0;
+#else
+		vec3 ndc = vec3(uv * 2.0 - 1.0, depth);
+#endif
+		vec4 v = inv_projection * vec4(ndc, 1.0);
+		float in_front = v.z / v.w - q.z;
+		if (in_front > 0.01 && in_front < contact_thickness) {
+			// the nearer along the ray, the darker
+			shaded = max(shaded, 1.0 - float(i) / float(contact_taps));
+		}
+	}
+	return 1.0 - shaded;
+}
+
 // how much of the sun's light is kept at a point: the share that gets there, and what the water between it and what
 // shades it scatters back into the shade (the longer that gap and the deeper, the more); from both maps
 // x: kept, y: the sun's share alone (for the caustics)
@@ -188,6 +225,14 @@ void fragment() {
 	vec2 sun = vec2(1.0);
 	if (sun_map_on > 0.5 && far < 0.5) {
 		sun = sun_kept(world, normal, FRAGCOORD.xy);
+		// up close, what the maps are too coarse for
+		if (contact_taps > 0 && d < 12.0 && sun.y > 0.01 && dot(normal, sun_map_direction) < 0.0) {
+			vec3 view_normal = normalize((VIEW_MATRIX * vec4(normal, 0.0)).xyz);
+			vec3 toward = normalize((VIEW_MATRIX * vec4(-sun_map_direction, 0.0)).xyz);
+			float contact = contact_light(view.xyz, view_normal, toward, PROJECTION_MATRIX, INV_PROJECTION_MATRIX);
+			contact = mix(1.0, contact, contact_strength * (1.0 - smoothstep(8.0, 12.0, d)));
+			sun *= contact;
+		}
 	}
 	// over each 2x2 block of pixels, which the GPU shades together, the average: the noise of the spirals' turn goes
 	vec2 odd = mod(floor(FRAGCOORD.xy), 2.0);

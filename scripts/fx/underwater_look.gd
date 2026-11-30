@@ -25,7 +25,9 @@ extends Node
 # shadow edges do not crawl). The water column pass takes the sun's light out of what is in their shade, with a
 # penumbra as wide as the gap between the shade and what casts it (sharp at a rock's foot, wide and soft under the
 # boat), and lighter the longer that gap is, as the water between them scatters light into it. Godot's own (hard) sun
-# shadows are hidden while the view is under the water there, and shown above it and at low.
+# shadows are hidden while the view is under the water there, and shown above it and at low. Up close (within 12 m),
+# what is too small for the maps' texels (a blade of grass on the sand, a pebble, the ROV's skids) casts a short contact
+# shadow, from a few looks along the light in the depth picture (6 at medium, 8 at high, over 0.3 m).
 # Snell's window (scenery/shaders/underwater.gdshader) shows the sky it paints at low; from medium up, also what is
 # above the water as a small camera at the surface above the view sees it, every other frame at medium (256 px),
 # every frame at high (320 px), only while the view is under the water and looks up enough to see the window.
@@ -86,6 +88,9 @@ const SUN_SOFTNESS = 0.04
 const SUN_PENUMBRA_MAX = 0.6
 const SUN_FILL = 0.03
 const SUN_FILL_DEPTH = 0.008
+# the small things' contact shadows, up close: looks along the light at medium and at high (0: none)
+const CONTACT_TAPS_MEDIUM = 6
+const CONTACT_TAPS_HIGH = 8
 # m, how far Godot's sun shadows reach while hidden
 const HIDDEN_SHADOW_DISTANCE = 0.1
 # Snell's window's view of what is above the water: degrees across, and tilted toward the view at most; m above the
@@ -447,6 +452,7 @@ func _make_sun_maps(size: int, vehicle_size: int):
 	column.set_shader_parameter("sun_map_on", 0.0)
 	column.set_shader_parameter("sun_search_taps", 8 if quality == Quality.HIGH else 6)
 	column.set_shader_parameter("sun_filter_taps", 16 if quality == Quality.HIGH else 10)
+	column.set_shader_parameter("contact_taps", CONTACT_TAPS_HIGH if quality == Quality.HIGH else CONTACT_TAPS_MEDIUM)
 	column.set_shader_parameter("sun_map_reach", SUN_MAP_REACH)
 	column.set_shader_parameter("sun_softness", SUN_SOFTNESS)
 	column.set_shader_parameter("sun_penumbra_max", SUN_PENUMBRA_MAX)
