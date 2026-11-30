@@ -3,7 +3,9 @@ extends Node
 ## free camera behind it at fixed poses (shallow, mid depth, at the reef, over the seabed, looking up at the surface, above
 ## the water looking down, the ROV lights in a darker spot, looking up at the support boat from beside it, close to
 ## the coral's gaps and overhangs, and down at the boat's shadow on the sand), shots of shadows (the boat's on the sand
-## from beside it and from far off, the ROV's from a free camera above it, under rock overhangs, the lamps at depth), the
+## from beside it and from far off, the ROV's from a free camera above it, under rock overhangs, the lamps at depth), how
+## far the view goes (a black and a white post on open sand 10, 20 and 30 m ahead of the ROV camera, with where they are
+## on the image, `VISUALS target ...`, for their contrast), the
 ## sky through Snell's window from just under the surface and the sky above the water, a short sequence of consecutive
 ## frames while the camera glides over shadows (for the shimmer of shadow edges), then the average frame time over a few
 ## seconds at one pose. Prints VISUALS lines (`VISUALS shot NAME ...` once each image is on screen, `VISUALS fps=...`).
@@ -35,6 +37,12 @@ const SETTLE_FRAMES = 150  # after moving the ROV: the particles it carries re-e
 const FREE_FRAMES = 12  # after switching to the free camera at the same pose
 const CREVICE = Vector3(-4.3, -1.7, -5.2)
 const CREVICE_YAW = 128.0
+# the visibility shots: the ROV camera 1.2 m over the flat sand at z 3 (about -4.0 from x -34 to 34), level along +x,
+# at a black and a white post (1 m wide, 3 m tall, 1.8 m apart) these many metres ahead
+const VISIBILITY_FROM = Vector3(-26.0, -2.8, 3.0)
+const VISIBILITY_TARGETS = [10, 20, 30]
+const POST_SIZE = Vector3(1.0, 3.0, 1.0)
+const POST_GAP = 1.8
 
 
 func _enter_tree():
@@ -247,6 +255,9 @@ func _run():
 	_lights(true)
 	await _pose("lamp_deep", Vector3(-1.8, -3.1, -4.6), 160, -18, SETTLE_FRAMES, Vector3(1.8, 0.6, 0.6), Vector3(-1.8, -1.0, -1.0))
 	_lights(false)
+	# how far the view goes: a black and a white post on open sand, 10, 20 and 30 m ahead
+	for d in VISIBILITY_TARGETS:
+		await _target("vis_%d" % d, d)
 	# the sky through Snell's window from 0.4 m under the surface, 35 degrees up toward the boat (the free camera a little
 	# deeper, behind); then the camera out of the water, 0.5 m above it, the same way 15 degrees up: the sky above it
 	await _pose("sky_lookup", Vector3(-3.0, s - 0.4, 3.5), 170, 35, SETTLE_FRAMES, Vector3(1.5, -0.5, 1.5), Vector3(-3.0, 1.2, -1.0))
@@ -256,6 +267,63 @@ func _run():
 		await _glide()
 	if measure_fps:
 		await _fps()
+
+
+# the ROV camera at VISIBILITY_FROM, level along +x, at a black and a white post standing on the sand `metres` ahead
+# (side by side across the view); the ROV camera's shot only. Prints where on the image each post's upper part is
+# (from 1.8 m over the sand to its top, where the water is behind it), and the water on either side of the pair, for
+# the contrast: `VISUALS target NAME distance=D black=x0,y0,x1,y1 white=... left=... right=...`
+func _target(name: String, metres: float):
+	if only.size() and not name in only:
+		return
+	_place(name, VISIBILITY_FROM, 0, 0)
+	var posts = Node3D.new()
+	posts.name = "VisibilityPosts"
+	add_child(posts)
+	var rects = {}
+	# along the camera's own heading, which is not quite the ROV's
+	var ahead = -cam.global_basis.z
+	ahead = Vector3(ahead.x, 0.0, ahead.z).normalized()
+	var across = Vector3(-ahead.z, 0.0, ahead.x)
+	for side in [["black", -0.5, Color(0.04, 0.04, 0.04)], ["white", 0.5, Color(0.8, 0.8, 0.8)]]:
+		var at = cam.global_position + ahead * metres + across * side[1] * POST_GAP
+		var hit = get_viewport().world_3d.direct_space_state.intersect_ray(
+				PhysicsRayQueryParameters3D.create(Vector3(at.x, 0.0, at.z), Vector3(at.x, -20.0, at.z)))
+		var foot = hit.position.y if hit else -4.0
+		var post = MeshInstance3D.new()
+		post.mesh = BoxMesh.new()
+		post.mesh.size = POST_SIZE
+		var material = StandardMaterial3D.new()
+		material.albedo_color = side[2]
+		material.roughness = 1.0
+		post.material_override = material
+		posts.add_child(post)
+		post.global_position = Vector3(at.x, foot + POST_SIZE.y * 0.5 - 0.1, at.z)
+		rects[side[0]] = _screen_rect(Vector3(at.x - POST_SIZE.x * 0.5, foot + 1.8, at.z - POST_SIZE.z * 0.25),
+				Vector3(at.x - POST_SIZE.x * 0.5, foot + POST_SIZE.y - 0.25, at.z + POST_SIZE.z * 0.25))
+	await get_tree().physics_frame
+	_restart_particles()
+	await _shot("rov_" + name, SETTLE_FRAMES)
+	var b: Rect2 = rects["black"]
+	var w: Rect2 = rects["white"]
+	var width = max(b.size.x, 3.0)
+	var left = Rect2(b.position.x - width * 2.0, b.position.y, width, b.size.y)
+	var right = Rect2(w.end.x + width, w.position.y, width, w.size.y)
+	print("VISUALS target %s distance=%.1f black=%s white=%s left=%s right=%s" % [name, metres, _rect_text(b), _rect_text(w),
+			_rect_text(left), _rect_text(right)])
+	posts.queue_free()
+
+
+# where on the ROV camera's image a box between two world corners is (pixels)
+func _screen_rect(a: Vector3, b: Vector3) -> Rect2:
+	var r = Rect2(cam.unproject_position(a), Vector2.ZERO)
+	for c in [Vector3(a.x, a.y, b.z), Vector3(a.x, b.y, a.z), Vector3(a.x, b.y, b.z), Vector3(b.x, a.y, a.z), b]:
+		r = r.expand(cam.unproject_position(c))
+	return r
+
+
+func _rect_text(r: Rect2) -> String:
+	return "%d,%d,%d,%d" % [r.position.x, r.position.y, r.end.x, r.end.y]
 
 
 # the ROV camera gliding 2 cm a frame and turning a little, 1.7 m over the sand by the boat's shadow, with grass
