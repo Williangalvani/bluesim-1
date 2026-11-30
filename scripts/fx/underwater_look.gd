@@ -34,8 +34,9 @@ extends Node
 # At every quality floating hulls (the support boat's, group "boats") are lit from below under the water rather than
 # flat (scripts/fx/hull_underwater.gdshader), with the caustics' shimmer on them from medium up.
 # At every quality the vehicle's lamps keep the colour of what they light (the water column pass), light up the snow in
-# their beams, and glow along them in the water (scripts/fx/lamp_beam.gdshader); and the image gets a little darker
-# deeper down, as the exposure of a camera that does not adapt all the way would.
+# their beams, and glow along them in the water (scripts/fx/lamp_beam.gdshader), and cast soft-edged shadows (at low,
+# the first lamp only); and the image gets a little darker deeper down, as the exposure of a camera that does not adapt
+# all the way would.
 
 const CameraWaterline = preload("res://scripts/camera_waterline.gd")
 const WATER_COLUMN_SHADER = preload("res://scripts/fx/water_column.gdshader")
@@ -106,6 +107,8 @@ const SKY_VIEW_HEIGHT = 0.1
 const CAUSTICS = 1.3
 # m, the lamps' beams in the water
 const BEAM_LENGTH = 6.0
+# how soft the lamps' shadows are (Godot's shadow blur)
+const LAMP_SHADOW_BLUR = 1.5
 # how much darker the image gets from 5 m to 15 m down
 const DEEP_EXPOSURE = 0.8
 # the compatibility renderer adds up lights on sRGB values, so the lamps light more there than on Forward+; at quality
@@ -207,6 +210,11 @@ func _ready():
 				lamp.light_color = lamp.light_color * (COMPATIBILITY_LAMPS_LOW if quality == Quality.LOW else COMPATIBILITY_LAMPS)
 			beams.append(_beam(lamp))
 			lamp.add_child(beams[-1])
+			# soft-edged shadows, as the water scatters their light too; at low, only the first lamp's
+			lamp.shadow_blur = LAMP_SHADOW_BLUR
+			if quality == Quality.LOW and lamps.size() > 1:
+				lamp.set_meta("no_shadow", true)
+				lamp.shadow_enabled = false
 	# Forward+'s AgX takes more of the colour out than the compatibility renderer's: give some back, so the desktop
 	# looks like the web
 	if RenderingServer.get_current_rendering_method() != "gl_compatibility":

@@ -289,9 +289,11 @@ func apply_water_drag():
 func set_spotlights_energy(energy):
 	for light in [$light1, $light2, $light3, $light4]:
 		light.light_energy = energy
-		# an unlit light still renders its shadow map every frame
-		if light.shadow_enabled != (energy > 0):
-			light.shadow_enabled = energy > 0
+		# an unlit light still renders its shadow map every frame (and one marked no_shadow casts none: the underwater
+		# look's low quality keeps one lamp's)
+		var casts = energy > 0 and not light.get_meta("no_shadow", false)
+		if light.shadow_enabled != casts:
+			light.shadow_enabled = casts
 
 
 func actuate_servo(id, percentage):
