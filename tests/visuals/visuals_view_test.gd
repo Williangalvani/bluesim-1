@@ -6,7 +6,9 @@ extends Node
 ## from beside it and from far off, the ROV's from a free camera above it, under rock overhangs, the lamps at depth), how
 ## far the view goes (a black and a white post on open sand 10, 20 and 30 m ahead of the ROV camera, with where they are
 ## on the image, `VISUALS target ...`, for their contrast), the
-## sky through Snell's window from just under the surface and the sky above the water, a short sequence of consecutive
+## sky through Snell's window from just under the surface and the sky above the water, the light shafts (looking up
+## toward the sun at three depths, the darker column under the boat, a long level view to the visibility, and a short
+## sequence of frames 0.1 s apart as they wander and flicker with the waves), a short sequence of consecutive
 ## frames while the camera glides over shadows (for the shimmer of shadow edges), then the average frame time over a few
 ## seconds at one pose. Prints VISUALS lines (`VISUALS shot NAME ...` once each image is on screen, `VISUALS fps=...`).
 ## For repeatable images run it with `--fixed-fps 60`, so the shaders' TIME and the particles advance by the same step
@@ -15,7 +17,8 @@ extends Node
 ## drawing and wait S real seconds after each shot, for screenshots taken by a web driver), only=NAME[,NAME] (just
 ## those poses), freeenv=world (the free camera shows the level's WorldEnvironment, like BlueSim's third-person camera,
 ## instead of the ROV camera's environment), nofps (skip the frame time measurement), fps_s=S (measure for S s, default 3),
-## glide=N (frames in the shimmer sequence, default 36; 0 skips it).
+## glide=N (frames in the shimmer sequence, default 36; 0 skips it), shafts=N (frames in the shafts' sequence, default 8;
+## 0 skips it).
 var rov: RigidBody3D
 var cam: Camera3D
 var ext: Camera3D
@@ -27,6 +30,7 @@ var free_world_env := false
 var measure_fps := true
 var fps_s := 3.0
 var glide_frames := 36
+var shaft_frames := 8
 var gliding := false
 var hold: Transform3D
 var holding := false
@@ -43,6 +47,8 @@ const VISIBILITY_FROM = Vector3(-26.0, -2.8, 3.0)
 const VISIBILITY_TARGETS = [10, 20, 30]
 const POST_SIZE = Vector3(1.0, 3.0, 1.0)
 const POST_GAP = 1.8
+# the light shafts: the sun, seen from in the water, at yaw -65 (toward +x+z), 70 degrees up
+const SUN_YAW = -65.0
 
 
 func _enter_tree():
@@ -58,6 +64,7 @@ func _enter_tree():
 		if a == "nofps": measure_fps = false
 		if a.begins_with("fps_s="): fps_s = float(a.substr(6))
 		if a.begins_with("glide="): glide_frames = int(a.substr(6))
+		if a.begins_with("shafts="): shaft_frames = int(a.substr(7))
 	if not web:
 		DirAccess.make_dir_recursive_absolute(out)
 
@@ -263,10 +270,50 @@ func _run():
 	await _pose("sky_lookup", Vector3(-3.0, s - 0.4, 3.5), 170, 35, SETTLE_FRAMES, Vector3(1.5, -0.5, 1.5), Vector3(-3.0, 1.2, -1.0))
 	if not only.size() or "sky_above" in only:
 		await _pose("sky_above", Vector3(-3.0, s + 0.5, 3.5), 170, 15, 480)
+	await _shafts()
 	if glide_frames > 0 and (not only.size() or "glide" in only):
 		await _glide()
 	if measure_fps:
 		await _fps()
+
+
+# the light shafts: looking up toward the sun 1.5, 4 and 6.5 m down over the open sand by the work pad; beside the
+# boat, 3 m down, level across the column of water its hull shades (the free camera further off, the boat and the column
+# under it in view); level along the open sand 3 m down, as far as one sees; behind the boat's stern and beside its
+# hull, up at it and the column under it; then a sequence of the ROV camera's frames
+# 6 frames (0.1 s) apart at mid depth, a little up across the shafts, as they wander and flicker
+func _shafts():
+	var s = Globals.surface_altitude
+	for depth in [1.5, 4.0, 6.5]:
+		await _pose("shafts_up_%d" % int(depth * 10), Vector3(3.0, s - depth, 4.0), SUN_YAW, 55,
+				SETTLE_FRAMES, Vector3(-2.0, -0.5, 2.0), Vector3(1.0, 2.0, -1.0))
+	await _pose("shafts_boat", Vector3(-1.5, s - 3.0, 5.5), 145, 8, SETTLE_FRAMES, Vector3(5.0, -1.0, 4.0), Vector3(-6.0, -0.5, -4.5))
+	await _pose("shafts_far", Vector3(-26.0, s - 3.0, 3.0), 0, 6)
+	# 2.5 m down 2.5 m behind the boat's stern, 22 degrees up at it, its outboard and its anchor chain, the column it
+	# shades going down and away to the right; and 3.5 m down 2 m off its side, 45 degrees up at its hull and the column
+	# under it
+	await _boat_pose("shafts_stern", 4.5, 0.0, 2.5, 180, 22)
+	await _boat_pose("shafts_under", 0.0, -2.0, 3.5, 90, 45)
+	if shaft_frames <= 0 or (only.size() and not "shafts_anim" in only):
+		return
+	_place("shafts_anim", Vector3(-4, s - 4.0, -6), 35, 15)
+	await get_tree().physics_frame
+	_restart_particles()
+	await _wait(SETTLE_FRAMES)
+	for i in shaft_frames:
+		await _shot("rov_shafts_anim_%02d" % i, 6 if i > 0 else 0)
+
+
+# a pose by the support boat, wherever the level has it and however it heads (4 m long, its stern 2 m from its middle):
+# back m from its middle toward its stern and across m to the side of it that is to the left looking at the stern,
+# depth m down, looking turn degrees left of toward the stern
+func _boat_pose(name: String, back: float, across: float, depth: float, turn: float, pitch: float):
+	var boat: Node3D = get_tree().get_first_node_in_group("boats")
+	var stern = Vector3(boat.global_basis.z.x, 0, boat.global_basis.z.z).normalized()
+	var side = Vector3.UP.cross(stern)
+	var at = boat.global_position + stern * back + side * across
+	var look = stern.rotated(Vector3.UP, deg_to_rad(turn))
+	await _pose(name, Vector3(at.x, Globals.surface_altitude - depth, at.z), rad_to_deg(atan2(-look.z, look.x)), pitch)
 
 
 # the ROV camera at VISIBILITY_FROM, level along +x, at a black and a white post standing on the sand `metres` ahead
