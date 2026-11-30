@@ -48,6 +48,10 @@ uniform vec3 sun_direct = vec3(0.0);
 uniform vec3 sun_toward = vec3(0.0, 1.0, 0.0);
 uniform vec3 ambient_light = vec3(0.3);
 
+// the environment's exposure, which the compatibility renderer scales the light and its fog by as it draws, before
+// this pass reads them
+uniform float buffer_exposure = 1.0;
+
 // the crevices' darkening: how many looks round a point in the depth (0: none), how far (m), and how much darker the
 // most hemmed-in spots get
 uniform int crevice_taps = 0;
@@ -207,11 +211,25 @@ void fragment() {
 	view.xyz /= view.w;
 	float d = length(view.xyz);
 	vec3 world = (INV_VIEW_MATRIX * vec4(view.xyz, 1.0)).xyz;
-	// take Godot's fog back out, which each renderer mixes in its own space (Forward+ linear, the compatibility
-	// renderer sRGB), to put it back in linear on both: what is left is the light off the surface, losing its colour
+	// take Godot's fog back out, which both renderers mix into the light in linear (the compatibility renderer then
+	// scales it by the exposure and stores it sRGB-encoded), to put the water's back: what is left is the light off the
+	// surface, losing its colour. Far off nearly all of it is fog, so the fog taken out must be the fog put in
 	float fog = water_fog_amount(d);
-	vec3 surface = from_buffer(max(color - to_buffer(water_fog_color) * fog, vec3(0.0)) / max(1.0 - fog, 0.001));
-	float far = step(0.999, d / 600.0);
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	vec3 fogged = water_fog_color * buffer_exposure;
+#else
+	vec3 fogged = water_fog_color;
+#endif
+	vec3 surface = max(from_buffer(color) - fogged * fog, vec3(0.0)) / max(1.0 - fog, 0.001);
+	// the background, where nothing was drawn: as far off as the far plane, at whichever end of the depth range is the
+	// further (the depth may be reversed)
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+	vec4 end_a = INV_PROJECTION_MATRIX * vec4(ndc.xy, -1.0, 1.0);
+#else
+	vec4 end_a = INV_PROJECTION_MATRIX * vec4(ndc.xy, 0.0, 1.0);
+#endif
+	vec4 end_b = INV_PROJECTION_MATRIX * vec4(ndc.xy, 1.0, 1.0);
+	float far = step(0.999 * max(length(end_a.xyz / end_a.w), length(end_b.xyz / end_b.w)), d);
 	vec3 normal = normalize(cross(dFdy(world), dFdx(world)));
 	normal *= sign(dot(normal, CAMERA_POSITION_WORLD - world));
 	// darker in the crevices, under overhangs and between the rocks and corals, where less of the water's light gets
@@ -253,10 +271,11 @@ void fragment() {
 		surface *= (rest + direct * sun_share) / (rest + direct + 0.0001);
 	}
 	// the caustics, on whatever faces the sun and is not in its shade, fading with depth, and before they shimmer into
-	// a blur in the distance
+	// a blur in the distance, or the water hides them
 	if (water_caustics > 0.0 && far < 0.5) {
 		float facing = clamp(dot(normal, -water_sun_direction) * 1.4, 0.0, 1.0);
-		float fade = water_caustics * facing * sunlit * exp(-0.06 * water_depth_at(world.y)) * (1.0 - smoothstep(10.0, 28.0, d));
+		float fade = water_caustics * facing * sunlit * exp(-0.06 * water_depth_at(world.y))
+			* (1.0 - smoothstep(min(10.0, water_visibility * 0.4), min(28.0, water_visibility * 1.1), d));
 		if (fade > 0.002) {
 			float c = water_caustics_at(world, TIME);
 			surface *= 1.0 + fade * (c - 0.25);
@@ -271,6 +290,7 @@ void fragment() {
 	// and the haze is the water's own, by where the view goes
 	vec3 dir = normalize(world - CAMERA_POSITION_WORLD);
 	vec3 haze = water_haze(dir, water_depth_at(CAMERA_POSITION_WORLD.y), d);
-	color = to_buffer(surface * kept * (1.0 - fog) + haze * fog);
+	// where nothing was drawn, the water itself, as far as it goes
+	color = to_buffer(mix(surface * kept * (1.0 - fog) + haze * water_haze_amount(d), haze, far));
 	ALBEDO = color + water_dither(FRAGCOORD.xy) / 255.0;
 }

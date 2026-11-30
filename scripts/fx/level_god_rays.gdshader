@@ -4,7 +4,9 @@
 // - render_priority 1 on the material (set by levels/baselevel.gd) draws them after the water, not under it;
 // - brightness follows the depth below BlueSim's surface (surface_y): a short fade-in under the surface, nothing above
 //   it, and the level's fade towards the seafloor (floor_y);
-// - speed scales the shimmer, which was 0.45 and 0.31 rad/s.
+// - speed scales the shimmer, which was 0.45 and 0.31 rad/s;
+// - they fade out before the visibility (water_visibility, scripts/fx/water_visibility.gd) if that is nearer than the
+//   level's far fade.
 // Additive, unshaded, no depth texture: WebGL2 / gl_compatibility safe like the original.
 shader_type spatial;
 render_mode blend_add, unshaded, cull_disabled, depth_draw_never, shadows_disabled, fog_disabled;
@@ -18,6 +20,7 @@ uniform float speed = 2.5;            // shimmer speed, 1 = the level's original
 uniform float surface_y = 3.53;       // world height of the water surface
 uniform float surface_fade = 0.3;     // metres under the surface over which the shafts fade in
 uniform float floor_y = -5.0;         // world height the shafts reach at the seafloor
+global uniform float water_visibility;
 varying float v_int;
 varying float v_phase;
 varying vec3 v_wpos;
@@ -34,6 +37,7 @@ void fragment() {
 	float time = TIME * speed;
 	float n = 0.55 + 0.45 * sin(time * 0.45 + v_phase + v_wpos.x * 0.6 + v_wpos.y * 0.15) * sin(time * 0.31 + v_wpos.z * 0.8 + v_phase * 1.7);
 	float d = length(VERTEX);                                                              // view-space distance
-	float df = smoothstep(near_fade_begin, near_fade_end, d) * (1.0 - smoothstep(far_fade_begin, far_fade_end, d));
+	float df = smoothstep(near_fade_begin, near_fade_end, d)
+		* (1.0 - smoothstep(min(far_fade_begin, water_visibility * 0.6), min(far_fade_end, water_visibility * 1.1), d));
 	ALBEDO = tint.rgb * strength * v_int * edge * along * n * df;
 }

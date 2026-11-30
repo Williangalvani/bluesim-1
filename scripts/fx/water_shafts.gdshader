@@ -1,9 +1,9 @@
 // Shafts of sunlight down from the surface, wherever the camera is: thin sheets of light on a grid fixed to the world
 // (so they stay put as the camera moves), the grid's cells around the camera taking turns at having one. Each runs
 // along the refracted sunlight and turns about its length to face the camera; brightest just under the surface and
-// looking toward the sun, they fade with depth, with distance and right in front of the camera, and flicker slowly as
-// the waves above them focus the light. scripts/fx/underwater_look.gd builds the mesh: a strip of quads per cell of the
-// grid, UV across (-1 to 1) and down (0 to 1) the shaft, UV2.x the cell's number.
+// looking toward the sun, they fade with depth, with distance (before the visibility) and right in front of the
+// camera, and flicker slowly as the waves above them focus the light. scripts/fx/underwater_look.gd builds the mesh: a
+// strip of quads per cell of the grid, UV across (-1 to 1) and down (0 to 1) the shaft, UV2.x the cell's number.
 shader_type spatial;
 render_mode blend_add, unshaded, fog_disabled, depth_draw_never, cull_disabled, shadows_disabled, world_vertex_coords;
 
@@ -50,7 +50,7 @@ void vertex() {
 	float toward_sun = max(dot(-to_camera, -down), 0.0);
 	brightness = present * flicker
 		* smoothstep(0.0, 0.08, UV.y) * (1.0 - smoothstep(0.55, 1.0, UV.y))
-		* smoothstep(2.0, 7.0, d) * (1.0 - smoothstep(14.0, 24.0, d))
+		* smoothstep(2.0, 7.0, d) * (1.0 - smoothstep(water_visibility * 0.55, water_visibility * 0.95, d))
 		// toward the grid's edge, where the cells wrap round as the camera moves
 		* (1.0 - smoothstep(0.45, 0.95, length(top - centre) / ((cells * 0.5 - 0.5) * spacing)))
 		* exp(-0.08 * water_depth_at(point.y))

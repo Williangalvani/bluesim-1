@@ -1,5 +1,6 @@
 extends CanvasLayer
-# What the vehicle's camera shows as it crosses the water surface: the sky and no water fog above it, its image split
+# What the vehicle's camera shows as it crosses the water surface: the sky and no water fog above it, and all of its
+# range (under the water it draws no further than one sees there, scripts/fx/water_visibility.gd), its image split
 # along the waterline while the surface crosses its dome, water drops drying off its lens as it comes out, and
 # whitewater on each crossing
 
@@ -20,6 +21,7 @@ const LensDrops = preload("res://scripts/lens_drops.gd")
 # view is a SubViewport shown by a SubViewportContainer (BlueSim's ROV view) they are drawn over it and replace the
 # lens_drops overlay below; set USE_SURFACING_DROPS = false to go back to that one.
 const SurfacingDrops = preload("res://scripts/surfacing_drops.gd")
+const WaterVisibility = preload("res://scripts/fx/water_visibility.gd")
 const USE_SURFACING_DROPS = true
 
 const LENS_WATER_SHADER = """
@@ -180,6 +182,9 @@ void fragment() {
 
 var camera: Camera3D
 var camera_near: float
+# m, how far the camera draws above the water, and under it
+var camera_far: float
+var underwater_far: float
 var underwater_environment: Environment
 var surface_environment = make_surface_environment()
 # m, of the camera above the surface
@@ -229,6 +234,9 @@ func _init(vehicle_camera: Camera3D):
 	camera = vehicle_camera
 	underwater_environment = camera.environment
 	camera_near = camera.near
+	camera_far = camera.far
+	underwater_far = min(camera_far, WaterVisibility.far())
+	camera.far = underwater_far
 	other_side.render_target_update_mode = SubViewport.UPDATE_DISABLED
 	other_side.add_child(other_camera)
 	add_child(other_side)
@@ -264,6 +272,7 @@ func _process(delta):
 	if above_water != (height > (-HYSTERESIS if above_water else HYSTERESIS)):
 		above_water = not above_water
 		camera.environment = surface_environment if above_water else underwater_environment
+		camera.far = camera_far if above_water else underwater_far
 		# a level's underwater effects, like light shafts, are meshes that would show in the air
 		get_tree().call_group("underwater_fx", "set_fx", not above_water)
 		splash = 1.0
@@ -379,7 +388,7 @@ func update_split():
 	other_side.size = Vector2i(get_viewport().get_visible_rect().size / 2)
 	other_camera.fov = camera.fov
 	other_camera.near = camera.near
-	other_camera.far = camera.far
+	other_camera.far = underwater_far if above_water else camera_far
 	other_camera.environment = underwater_environment if above_water else surface_environment
 	other_camera.global_transform = camera.global_transform
 	# where the dome is on the other side of the surface, so it does not look at the water from the wrong side

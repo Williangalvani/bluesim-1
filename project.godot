@@ -26,6 +26,7 @@ ControllerIcons="*res://addons/controller_icons/ControllerIcons.gd"
 [bluesim]
 
 visuals/quality="auto"
+visuals/visibility_m=25.0
 
 [debug]
 
@@ -233,7 +234,7 @@ water_surface_y={
 }
 water_absorption={
 "type": "vec3",
-"value": Vector3(0.1, 0.02, 0)
+"value": Vector3(0.185, 0.03, 0)
 }
 water_fog_color={
 "type": "vec3",
@@ -241,7 +242,7 @@ water_fog_color={
 }
 water_fog_density={
 "type": "float",
-"value": 0.06
+"value": 0.154
 }
 water_scatter_color={
 "type": "vec3",
@@ -281,5 +282,9 @@ water_lamp_color={
 }
 water_column_extinction={
 "type": "vec3",
-"value": Vector3(0.12, 0.04, 0.025)
+"value": Vector3(0.25, 0.068, 0.032)
+}
+water_visibility={
+"type": "float",
+"value": 25.0
 }

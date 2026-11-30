@@ -218,7 +218,7 @@ void fragment()
 		float d = length(VERTEX);
 		float fog = water_fog_amount(d);
 		vec3 haze = water_haze(up_ray, water_depth_at(CAMERA_POSITION_WORLD.y), d);
-		vec3 seen = surface_color * water_transmittance(d) * (1.0 - fog) + haze * fog;
+		vec3 seen = surface_color * water_transmittance(d) * (1.0 - fog) + haze * water_haze_amount(d);
 		ALBEDO = vec3(0.0);
 		METALLIC = 0.0;
 		ROUGHNESS = 1.0;

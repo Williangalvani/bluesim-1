@@ -28,6 +28,9 @@ global uniform float water_lamp_range;
 global uniform vec3 water_lamp_color;
 // per metre, what the sunlight and the light of the sky lose on the way down to a point, all of it, grey and colour
 global uniform vec3 water_column_extinction;
+// m, how far one sees under the water (scripts/fx/water_visibility.gd): a dark thing that far off keeps 1 % of its
+// contrast
+global uniform float water_visibility;
 
 vec3 srgb_to_linear_ext(vec3 c) {
 	c = max(c, vec3(0.0));
@@ -112,6 +115,12 @@ vec3 water_haze(vec3 dir, float camera_depth, float d) {
 // Godot's fog amount for a point d metres from the camera (exponential fog, no height fog)
 float water_fog_amount(float d) {
 	return 1.0 - exp(-d * water_fog_density);
+}
+
+// how much of the water's own haze is in front of what is d metres away, by colour: as much as the water took out of
+// the light from it, grey and colour, so that a thing keeps exp(-attenuation * d) of its contrast
+vec3 water_haze_amount(float d) {
+	return 1.0 - exp(-d * water_fog_density) * water_transmittance(d);
 }
 
 vec2 water_hash2(vec2 p) {

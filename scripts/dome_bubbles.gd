@@ -49,18 +49,15 @@ func _init():
 	position = Vector3(0, 0, -DOME_DISTANCE)
 
 
-func _ready():
-	# the camera's underwater one, which it has until it surfaces, when the shader hides the bubbles
-	var camera = get_parent() as Camera3D
-	if camera and camera.environment:
-		var density = camera.environment.fog_density if camera.environment.fog_enabled else 0.0
-		draw_pass_1.material.set_shader_parameter("fog_density", density)
-
-
 func _process(delta):
 	var material = draw_pass_1.material as ShaderMaterial if draw_pass_1 else null
 	if not material or not is_visible_in_tree():
 		return
+	# the camera's underwater fog, as thick as the water's visibility makes it, kept as it was while the camera is out
+	# of the water, where the shader hides the bubbles
+	var camera = get_parent() as Camera3D
+	if camera and camera.environment and camera.environment.fog_enabled:
+		material.set_shader_parameter("fog_density", camera.environment.fog_density)
 	if not is_instance_valid(_sun):
 		_sun_search_wait -= delta
 		if _sun_search_wait <= 0:

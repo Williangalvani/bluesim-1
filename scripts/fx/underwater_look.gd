@@ -37,6 +37,11 @@ extends Node
 # their beams, and glow along them in the water (scripts/fx/lamp_beam.gdshader), and cast soft-edged shadows (at low,
 # the first lamp only); and the image gets a little darker deeper down, as the exposure of a camera that does not adapt
 # all the way would.
+# How far one sees under the water (scripts/fx/water_visibility.gd, default 25 m) sets how fast the water takes the
+# contrast and the colour out along a view, and down from the surface, the same at every quality: at low through
+# Godot's fog alone, as thick as the green's attenuation, from medium up the grey part of it in Godot's fog and the
+# colour on top in the water column pass. The caustics, the light shafts and the level's god rays fade out before it;
+# BlueSim's cameras draw no further than 1.6 times it under the water (all of their range above it).
 
 const CameraWaterline = preload("res://scripts/camera_waterline.gd")
 const WATER_COLUMN_SHADER = preload("res://scripts/fx/water_column.gdshader")
@@ -45,6 +50,7 @@ const MARINE_SNOW_SHADER = preload("res://scripts/fx/marine_snow.gdshader")
 const LAMP_BEAM_SHADER = preload("res://scripts/fx/lamp_beam.gdshader")
 const HULL_SHADER = preload("res://scripts/fx/hull_underwater.gdshader")
 const SUN_MAP_SHADER = preload("res://scripts/fx/sun_map.gdshader")
+const WaterVisibility = preload("res://scripts/fx/water_visibility.gd")
 
 enum Quality { LOW, MEDIUM, HIGH }
 const QUALITY_SETTING = "bluesim/visuals/quality"
@@ -58,11 +64,6 @@ const SUN_MAP_LAYER = 1 << 17
 const VEHICLE_LAYER = 1 << 16
 # the vehicle's lights, which neither depth map draws
 const LIGHTS_LAYER = 1 << 15
-
-# per metre, what the water takes out of the light on top of the grey fog along a view: red first, then green
-const ABSORPTION = Vector3(0.1, 0.02, 0.0)
-# per metre, what the light from above loses on its way down, grey and colour
-const COLUMN_EXTINCTION = Vector3(0.12, 0.04, 0.025)
 
 # the water's own glow looking level just under the surface (sRGB); Godot's fog gets it as it is at the camera's depth
 const SCATTER_COLOR = Color(0.05, 0.41, 0.52)
@@ -186,10 +187,14 @@ func _init(vehicle_camera: Camera3D):
 	ambient_energy = underwater_environment.ambient_light_energy
 	quality = get_quality()
 	exposure = underwater_environment.tonemap_exposure
+	# without the water column pass, Godot's fog alone takes the contrast out, as fast as the water does in the green
+	underwater_environment.fog_density = WaterVisibility.fog_density() if quality >= Quality.MEDIUM \
+			else WaterVisibility.attenuation().y
 
 
 func _ready():
-	print("underwater look: quality %s on %s" % [Quality.keys()[quality].to_lower(), RenderingServer.get_current_rendering_method()])
+	print("underwater look: quality %s on %s, visibility %.1f m" % [Quality.keys()[quality].to_lower(),
+			RenderingServer.get_current_rendering_method(), WaterVisibility.metres()])
 	if quality >= Quality.MEDIUM:
 		water_column = _screen_quad(WATER_COLUMN_SHADER, RenderingServer.MATERIAL_RENDER_PRIORITY_MIN)
 		water_column.material_override.set_shader_parameter("crevice_taps", 10 if quality == Quality.HIGH else 6)
@@ -683,12 +688,15 @@ func _set_optics():
 	_set_lamps()
 	# a camera that does not adapt all the way: a little darker deeper down
 	env.tonemap_exposure = exposure * lerp(1.0, DEEP_EXPOSURE, smoothstep(5.0, 15.0, depth))
+	if water_column:
+		water_column.material_override.set_shader_parameter("buffer_exposure", env.tonemap_exposure)
 	# without the water column pass, Godot's own glow toward the sun
 	env.fog_sun_scatter = 0.15 if quality == Quality.LOW else 0.0
 	RenderingServer.global_shader_parameter_set("water_surface_y", Globals.surface_altitude)
-	RenderingServer.global_shader_parameter_set("water_absorption", ABSORPTION)
-	RenderingServer.global_shader_parameter_set("water_column_extinction", COLUMN_EXTINCTION)
-	RenderingServer.global_shader_parameter_set("water_fog_density", env.fog_density if env.fog_enabled else 0.0)
+	RenderingServer.global_shader_parameter_set("water_absorption", WaterVisibility.absorption())
+	RenderingServer.global_shader_parameter_set("water_column_extinction", WaterVisibility.column_extinction())
+	RenderingServer.global_shader_parameter_set("water_fog_density", WaterVisibility.fog_density() if env.fog_enabled else 0.0)
+	RenderingServer.global_shader_parameter_set("water_visibility", WaterVisibility.metres())
 	var fog = env.fog_light_color.srgb_to_linear() * env.fog_light_energy
 	RenderingServer.global_shader_parameter_set("water_fog_color", Vector3(fog.r, fog.g, fog.b))
 	if quality == Quality.LOW:
@@ -729,7 +737,8 @@ static func _refracted(toward: Vector3) -> Vector3:
 
 
 static func _light_at_depth(depth: float) -> Vector3:
-	return Vector3(exp(-COLUMN_EXTINCTION.x * depth), exp(-COLUMN_EXTINCTION.y * depth), exp(-COLUMN_EXTINCTION.z * depth))
+	var k = WaterVisibility.column_extinction()
+	return Vector3(exp(-k.x * depth), exp(-k.y * depth), exp(-k.z * depth))
 
 
 static func _tinted(color: Color, by: Vector3) -> Color:
@@ -738,7 +747,7 @@ static func _tinted(color: Color, by: Vector3) -> Color:
 
 
 # the other cameras in the vehicle camera's view that have no environment of their own (BlueSim's third-person camera),
-# by which side of the surface they are on
+# by which side of the surface they are on, and as far as one sees there
 func _share_with_other_cameras():
 	var view = camera.get_viewport()
 	var other = view.get_camera_3d() if view else null
@@ -746,4 +755,9 @@ func _share_with_other_cameras():
 		return
 	if other.environment != null and other.environment != underwater_environment and other.environment != surface_environment:
 		return
-	other.environment = surface_environment if other.global_position.y > Globals.surface_altitude else underwater_environment
+	var above = other.global_position.y > Globals.surface_altitude
+	other.environment = surface_environment if above else underwater_environment
+	if not other.has_meta("far_above_water"):
+		other.set_meta("far_above_water", other.far)
+	var far_above = other.get_meta("far_above_water")
+	other.far = far_above if above else min(far_above, WaterVisibility.far())
