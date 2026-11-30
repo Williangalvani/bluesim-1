@@ -170,3 +170,33 @@ float water_caustics_at(vec3 world, float t) {
 float water_dither(vec2 frag) {
 	return fract(52.9829189 * fract(dot(frag, vec2(0.06711056, 0.00583715)))) - 0.5;
 }
+
+// the light shafts' pattern where the sunlight came in through the surface (entry, world xz, along a stretch of a view
+// `along` m long there) to a depth, from the picture of the waves' focal points (spots, made by
+// scripts/fx/underwater_look.gd: a point to each of its 8x8 cells, off its middle, each in one of four
+// channels that flare and fade at their own pace as the waves pass; mean, the mean of its channels added up). Two layers
+// of it, drifting their own ways with the waves (as the caustics' do), taken in all along the stretch (the filtering
+// along the gradient does that), and wider and softer the deeper, as the focus is lost; flares, how bright each layer's
+// four channels are at the time t (water_shaft_flares()), and layers, 1 for the first alone (fewer shafts, half the
+// work) or 2. 1 on average, 0 between the shafts
+float water_shaft_pattern(sampler2D spots, float mean, vec2 entry, vec2 along, float depth, float t, vec4 flares_a,
+		vec4 flares_b, int layers) {
+	// the picture's cells are 1 / 0.6 m across under the surface, a little wider deeper
+	float scale = 0.6 / 8.0 / (1.0 + 0.04 * depth);
+	float blur = (1.0 - exp(-0.06 * depth)) * 0.035;
+	vec2 a_along = along * scale;
+	vec2 a_side = length(a_along) > 1e-5 ? normalize(vec2(-a_along.y, a_along.x)) * blur : vec2(blur, 0.0);
+	vec4 a = textureGrad(spots, entry * scale + vec2(0.015, 0.009) * t, a_along, a_side);
+	if (layers < 2) {
+		return dot(a, flares_a) * 2.0 / mean;
+	}
+	vec4 b = textureGrad(spots, entry * scale * 1.7 + vec2(0.37, 0.61) - vec2(0.006, 0.019) * t, a_along * 1.7, a_side * 1.7);
+	return (dot(a, flares_a) + dot(b, flares_b)) / mean;
+}
+
+// how bright the four channels of the focal points' picture are at the time t, for the first layer of the shafts'
+// pattern (layer 0) or the second (1): each from 0 to 1, at its own pace
+vec4 water_shaft_flares(float t, float layer) {
+	return 0.5 + 0.5 * sin(t * mix(vec4(1.1, 1.7, 2.3, 1.4), vec4(1.5, 1.2, 1.9, 2.6), layer)
+			+ mix(vec4(0.0, 2.1, 4.2, 1.3), vec4(3.3, 0.7, 5.1, 2.4), layer));
+}

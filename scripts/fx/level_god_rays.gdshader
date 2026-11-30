@@ -1,6 +1,8 @@
 // A custom level's fake light shafts (the reef's UnderwaterFX/GodRays, scripts/fx/god_rays.gdshader in its pack),
-// redrawn for BlueSim's sea: the level was built for a surface 3.4 m higher than BlueSim's water plane, so its shafts
-// were brightest above the water and were cut off where the water's underside is drawn over them.
+// redrawn for BlueSim's sea, at quality low (from medium up scripts/fx/underwater_look.gd hides them and draws the
+// shafts as a volume, scripts/fx/water_shaft_volume.gdshader): the level was built for a surface 3.4 m higher than
+// BlueSim's water plane, so its shafts were brightest above the water and were cut off where the water's underside is
+// drawn over them.
 // - render_priority 1 on the material (set by levels/baselevel.gd) draws them after the water, not under it;
 // - brightness follows the depth below BlueSim's surface (surface_y): a short fade-in under the surface, nothing above
 //   it, and the level's fade towards the seafloor (floor_y);

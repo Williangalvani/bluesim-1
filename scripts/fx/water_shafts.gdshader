@@ -1,8 +1,9 @@
-// Shafts of sunlight down from the surface, wherever the camera is: thin sheets of light on a grid fixed to the world
-// (so they stay put as the camera moves), the grid's cells around the camera taking turns at having one. Each runs
+// Shafts of sunlight down from the surface, wherever the camera is, at quality low: thin sheets of light on a grid
+// fixed to the world (so they stay put as the camera moves), the grid's cells around the camera taking turns at having
+// one (from medium up scripts/fx/water_shaft_volume.gdshader draws the shafts instead). Each runs
 // along the refracted sunlight and turns about its length to face the camera; brightest just under the surface and
 // looking toward the sun, they fade with depth, with distance (before the visibility) and right in front of the
-// camera, and flicker slowly as the waves above them focus the light. scripts/fx/underwater_look.gd builds the mesh: a
+// camera, and flicker as the waves above them focus the light. scripts/fx/underwater_look.gd builds the mesh: a
 // strip of quads per cell of the grid, UV across (-1 to 1) and down (0 to 1) the shaft, UV2.x the cell's number.
 shader_type spatial;
 render_mode blend_add, unshaded, fog_disabled, depth_draw_never, cull_disabled, shadows_disabled, world_vertex_coords;
@@ -16,6 +17,9 @@ uniform float shaft_length = 14.0;
 uniform float strength = 0.5;
 // of the cells, how many have a shaft
 uniform float density = 0.6;
+// the picture of the waves' focal points (water_shaft_pattern())
+uniform sampler2D shaft_spots : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform float shaft_spots_mean = 1.0;
 
 varying float brightness;
 varying float across;
@@ -46,7 +50,11 @@ void vertex() {
 	// a cell without a shaft draws nothing
 	float present = step(r * 0.7 + r2 * 0.3, density);
 	float d = length(CAMERA_POSITION_WORLD - point);
-	float flicker = 0.55 + 0.45 * sin(TIME * (0.6 + r) + r2 * 40.0) * sin(TIME * (0.37 + r2 * 0.5) + r * 13.0);
+	// as the waves above it focus the light: the shafts' pattern where it comes in through the surface, as the volume
+	// of them (scripts/fx/water_shaft_volume.gdshader) and the caustics have it
+	float focus = water_shaft_pattern(shaft_spots, shaft_spots_mean, top, vec2(0.0), water_depth_at(point.y), TIME,
+			water_shaft_flares(TIME, 0.0), water_shaft_flares(TIME, 1.0), 2);
+	float flicker = 0.35 + 0.45 * min(focus, 3.0);
 	float toward_sun = max(dot(-to_camera, -down), 0.0);
 	brightness = present * flicker
 		* smoothstep(0.0, 0.08, UV.y) * (1.0 - smoothstep(0.55, 1.0, UV.y))

@@ -10,11 +10,19 @@ extends Node
 # Quality: low | medium | high, from the `quality=` user argument, else the web page's ?quality=, else the project
 # setting bluesim/visuals/quality, else (auto) medium on the web and high on the desktop.
 #   low: the environment alone, its light dimmed and tinted by the camera's depth; 600 specks of marine snow
-#     (scripts/fx/marine_snow.gdshader); Godot's sun shadows a little blurred and lighter
+#     (scripts/fx/marine_snow.gdshader); Godot's sun shadows a little blurred and lighter; light shafts as sheets on a
+#     grid round the camera (scripts/fx/water_shafts.gdshader), 5x5 cells, with the level's own (the reef's GodRays)
 #   medium: + soft bloom (the environment's glow, levels 4-6), the water column pass (scripts/fx/water_column.gdshader), colour lost per pixel with distance and depth,
 #     and caustics on everything under the water in place of the level's own (the reef's are on its sand alone);
-#     light shafts around the camera (scripts/fx/water_shafts.gdshader), 6x6 cells; 1500 specks of snow
-#   high: 8x8 cells of shafts, 3000 specks, glow level 3 too
+#     the light shafts as a volume (scripts/fx/water_shaft_volume.gdshader), 6 stretches along each view and one
+#     layer of their pattern, in place of the sheets and the level's own; 1500 specks of snow
+#   high: 14 stretches along each view for the shafts and two layers of their pattern, 3000 specks, glow level 3 too
+# The shafts come down along the refracted sunlight from where the waves focus it at the surface, drift and flicker as
+# the waves pass (water_shaft_pattern(), scripts/fx/water_optics.gdshaderinc, which also drives the sheets' flicker),
+# dim and widen with depth, and fade out before the visibility; from medium up whatever is in the sunlight's way in
+# the sun's depth maps (the boat, the rocks' overhangs, the ROV) leaves a darker column of water under it, soft-edged
+# and lighter deeper down, from a blurred picture of each map made whenever it is drawn
+# (scripts/fx/sun_shade_mask.gdshader).
 # From medium up the water column pass also darkens the crevices, the gaps between rocks and corals and what is under
 # their overhangs, from the depth around each point (6 looks at medium, 10 at high, within 0.4 m)
 # From medium up the sun's shadows under the water are soft, as the water makes them, and the caustics are not drawn in
@@ -46,10 +54,12 @@ extends Node
 const CameraWaterline = preload("res://scripts/camera_waterline.gd")
 const WATER_COLUMN_SHADER = preload("res://scripts/fx/water_column.gdshader")
 const WATER_SHAFTS_SHADER = preload("res://scripts/fx/water_shafts.gdshader")
+const WATER_SHAFT_VOLUME_SHADER = preload("res://scripts/fx/water_shaft_volume.gdshader")
 const MARINE_SNOW_SHADER = preload("res://scripts/fx/marine_snow.gdshader")
 const LAMP_BEAM_SHADER = preload("res://scripts/fx/lamp_beam.gdshader")
 const HULL_SHADER = preload("res://scripts/fx/hull_underwater.gdshader")
 const SUN_MAP_SHADER = preload("res://scripts/fx/sun_map.gdshader")
+const SUN_SHADE_MASK_SHADER = preload("res://scripts/fx/sun_shade_mask.gdshader")
 const WaterVisibility = preload("res://scripts/fx/water_visibility.gd")
 
 enum Quality { LOW, MEDIUM, HIGH }
@@ -83,6 +93,17 @@ const SUN_MAP_STRAY = 6.0
 const VEHICLE_MAP_SPAN = 3.0
 const VEHICLE_MAP_MOVE = 0.005
 const VEHICLE_MAP_TURN = 0.005
+# the shade the light shafts' volume takes from each map (scripts/fx/sun_shade_mask.gdshader): px across its picture's
+# each half; the depths its channels are for (m below the surface; for the vehicle's, below the vehicle) and where the
+# shade begins; and m, half the width of its little and of its wide blur
+const SHADE_MASK_CELLS = 128
+const SHADE_LEVELS = Vector4(1.0, 2.5, 5.0, 9.0)
+const SHADE_TOP = 0.0
+const SHADE_BLUR = Vector2(0.4, 2.5)
+const VEHICLE_SHADE_MASK_CELLS = 32
+const VEHICLE_SHADE_LEVELS = Vector4(0.0, 0.3, 0.8, 2.0)
+const VEHICLE_SHADE_TOP = -0.3
+const VEHICLE_SHADE_BLUR = Vector2(0.08, 0.5)
 # the sun's shadows under the water: how fast their penumbra widens with the gap to what casts them (the tangent of the
 # half angle the sunlight comes from once the water has spread it, the sun's own disc being a tenth of that), the
 # widest it gets (m), and per metre of that gap, and of depth, how much of the shade the water's own light fills in
@@ -111,6 +132,17 @@ const SKY_VIEW_TILT = 20.0
 const SKY_VIEW_HEIGHT = 0.1
 # how bright the water column pass's caustics are
 const CAUSTICS = 1.3
+# the light shafts: at low, sheets of light on a grid of this many cells across round the camera
+# (scripts/fx/water_shafts.gdshader); from medium up, the shafts as a volume (scripts/fx/water_shaft_volume.gdshader),
+# taken in over this many stretches along each view
+const SHAFT_CELLS_LOW = 5
+const SHAFT_SLICES_MEDIUM = 6
+const SHAFT_SLICES_HIGH = 14
+# m from the camera where the volume's shafts begin
+const SHAFT_NEAR = 1.0
+# the picture of the waves' focal points the shafts' pattern comes from: cells across, and pixels across a cell
+const SHAFT_SPOTS_CELLS = 8
+const SHAFT_SPOTS_CELL_PX = 16
 # m, the lamps' beams in the water
 const BEAM_LENGTH = 6.0
 # how soft the lamps' shadows are (Godot's shadow blur)
@@ -130,6 +162,7 @@ var surface_environment: Environment
 var quality: int
 var water_column: MeshInstance3D
 var shafts: MeshInstance3D
+var shaft_volume: MeshInstance3D
 var snow: MeshInstance3D
 var lamps: Array[SpotLight3D] = []
 var lamp_colors := {}
@@ -143,6 +176,8 @@ var water_materials: Array[ShaderMaterial] = []
 # the sun's depth maps, the level's and the vehicle's; the frames since the level's was drawn, and where around
 var sun_map: SubViewport
 var vehicle_map: SubViewport
+# and the shade the shafts' volume takes from each
+var shade_masks := {}
 var sun_map_age := 1 << 20
 var sun_map_center := Vector3.INF
 # where the vehicle was when its map was drawn, and the frames since
@@ -204,8 +239,21 @@ func _ready():
 		# like Forward+; without it a pass that reads the screen would tonemap twice
 		_bloom(underwater_environment, quality)
 	if quality >= Quality.MEDIUM:
-		shafts = _shafts(8 if quality == Quality.HIGH else 6)
+		shaft_volume = _screen_quad(WATER_SHAFT_VOLUME_SHADER, 1)
+		var slices = SHAFT_SLICES_HIGH if quality == Quality.HIGH else SHAFT_SLICES_MEDIUM
+		shaft_volume.material_override.set_shader_parameter("slices", slices)
+		shaft_volume.material_override.set_shader_parameter("slice_ends", _slice_ends(slices))
+		shaft_volume.material_override.set_shader_parameter("near_begin", SHAFT_NEAR)
+		# the shafts' pattern's second layer at high only
+		shaft_volume.material_override.set_shader_parameter("layers", 2 if quality == Quality.HIGH else 1)
+		camera.add_child(shaft_volume)
+	else:
+		shafts = _shafts(SHAFT_CELLS_LOW)
 		camera.add_child(shafts)
+	var spots = _shaft_spots()
+	var shafts_material: ShaderMaterial = (shaft_volume if shaft_volume else shafts).material_override
+	shafts_material.set_shader_parameter("shaft_spots", spots[0])
+	shafts_material.set_shader_parameter("shaft_spots_mean", spots[1])
 	if quality >= Quality.MEDIUM:
 		_make_sky_view(320 if quality == Quality.HIGH else 256)
 		_make_sun_maps(1024 if quality == Quality.HIGH else 512, 256 if quality == Quality.HIGH else 128)
@@ -231,6 +279,8 @@ func _ready():
 		underwater_environment.adjustment_enabled = true
 		underwater_environment.adjustment_saturation = 1.2
 	_find_suns.call_deferred()
+	if shaft_volume:
+		_hide_level_god_rays.call_deferred()
 
 
 static func _bloom(env: Environment, level: int):
@@ -287,6 +337,54 @@ static func _shafts(cells: int) -> MeshInstance3D:
 	# over the water's underside, like the level's shafts
 	node.material_override.render_priority = 1
 	return node
+
+
+# where the volume's stretches along a view begin and end (m from the camera): each in front of as much of the water's
+# haze as the next, from SHAFT_NEAR to where 0.5 % of it is left, past as far as one sees
+static func _slice_ends(slices: int) -> PackedFloat32Array:
+	var c = 4.60517 / WaterVisibility.metres()
+	var covered = 1.0 - exp(-c * SHAFT_NEAR)
+	var ends = PackedFloat32Array()
+	ends.resize(17)
+	for i in slices + 1:
+		var u = covered + (1.0 - covered) * float(i) / slices
+		ends[i] = -log(1.0 - u * 0.995) / c
+	return ends
+
+
+# the picture of the waves' focal points for the shafts' pattern (water_shaft_pattern(),
+# scripts/fx/water_optics.gdshaderinc), and the mean of its four channels added up: a spot to each of its cells, off
+# its middle, as bright as a random share of the brightest, in one of the channels at random (each flares at its own
+# pace); it tiles, and has mipmaps for the filtering along the views. The same every time
+static func _shaft_spots() -> Array:
+	const WIDTH = 0.15
+	var size = SHAFT_SPOTS_CELLS * SHAFT_SPOTS_CELL_PX
+	var random = RandomNumberGenerator.new()
+	random.seed = 360
+	var sums = PackedFloat32Array()
+	sums.resize(size * size * 4)
+	var reach = int(ceil(WIDTH * 3.0 * SHAFT_SPOTS_CELL_PX))
+	for cy in SHAFT_SPOTS_CELLS:
+		for cx in SHAFT_SPOTS_CELLS:
+			var channel = random.randi() % 4
+			var spot = (Vector2(cx, cy) + Vector2(0.5, 0.5) + Vector2(random.randf_range(-0.28, 0.28),
+					random.randf_range(-0.28, 0.28))) * SHAFT_SPOTS_CELL_PX
+			var bright = random.randf_range(0.5, 1.0)
+			var w = WIDTH * SHAFT_SPOTS_CELL_PX
+			for y in range(int(spot.y) - reach, int(spot.y) + reach + 2):
+				for x in range(int(spot.x) - reach, int(spot.x) + reach + 2):
+					var r = Vector2(x + 0.5, y + 0.5) - spot
+					var i = (posmod(y, size) * size + posmod(x, size)) * 4 + channel
+					sums[i] += bright * exp(-r.length_squared() / (w * w))
+	var bytes = PackedByteArray()
+	bytes.resize(sums.size())
+	var total = 0
+	for i in sums.size():
+		bytes[i] = clampi(roundi(sums[i] * 255.0), 0, 255)
+		total += bytes[i]
+	var image = Image.create_from_data(size, size, false, Image.FORMAT_RGBA8, bytes)
+	image.generate_mipmaps()
+	return [ImageTexture.create_from_image(image), float(total) / 255.0 / (size * size)]
 
 
 # a cone along the lamp's light, narrow end at the lamp
@@ -350,6 +448,13 @@ static func _fx_mesh(vertices, uv, uv2, indices, shader: Shader) -> MeshInstance
 	node.custom_aabb = AABB(Vector3(-1e5, -1e5, -1e5), Vector3(2e5, 2e5, 2e5))
 	node.top_level = true
 	return node
+
+
+# a level's own light shafts (the reef's UnderwaterFX/GodRays, levels/baselevel.gd), which the shafts' volume draws
+# from medium up, in the sunlight's way down rather than straight down, and shaded by what is in it
+func _hide_level_god_rays():
+	for rays in get_tree().root.find_children("GodRays", "GeometryInstance3D", true, false):
+		rays.visible = false
 
 
 func _find_suns():
@@ -481,18 +586,48 @@ func _make_sun_maps(size: int, vehicle_size: int):
 	sun_map = _make_depth_map("SunDepthMap", size, SUN_MAP_SPAN,
 			((1 << 20) - 1) & ~FX_LAYER & ~ABOVE_WATER_LAYER & ~VEHICLE_LAYER & ~LIGHTS_LAYER)
 	vehicle_map = _make_depth_map("VehicleSunDepthMap", vehicle_size, VEHICLE_MAP_SPAN, VEHICLE_LAYER | SUN_MAP_LAYER)
+	_set_maps("sun_map", sun_map.get_texture())
+	_set_maps("vehicle_map", vehicle_map.get_texture())
+	if shaft_volume:
+		shade_masks[sun_map] = _make_shade_mask(sun_map, SHADE_MASK_CELLS, SHADE_BLUR, "shade")
+		shade_masks[vehicle_map] = _make_shade_mask(vehicle_map, VEHICLE_SHADE_MASK_CELLS, VEHICLE_SHADE_BLUR,
+				"vehicle_shade")
+	_set_maps("sun_map_on", 0.0)
+	_set_maps("sun_map_reach", SUN_MAP_REACH)
 	var column: ShaderMaterial = water_column.material_override
-	column.set_shader_parameter("sun_map", sun_map.get_texture())
-	column.set_shader_parameter("vehicle_map", vehicle_map.get_texture())
-	column.set_shader_parameter("sun_map_on", 0.0)
 	column.set_shader_parameter("sun_search_taps", 8 if quality == Quality.HIGH else 6)
 	column.set_shader_parameter("sun_filter_taps", 16 if quality == Quality.HIGH else 10)
 	column.set_shader_parameter("contact_taps", CONTACT_TAPS_HIGH if quality == Quality.HIGH else CONTACT_TAPS_MEDIUM)
-	column.set_shader_parameter("sun_map_reach", SUN_MAP_REACH)
 	column.set_shader_parameter("sun_softness", SUN_SOFTNESS)
 	column.set_shader_parameter("sun_penumbra_max", SUN_PENUMBRA_MAX)
 	column.set_shader_parameter("sun_fill", SUN_FILL)
 	column.set_shader_parameter("sun_fill_depth", SUN_FILL_DEPTH)
+
+
+# the shade the shafts' volume takes from a depth map: a small picture of it blurred (sun_shade_mask.gdshader), drawn
+# whenever the map is, after it (it comes after it in the tree), and which the volume finds as prefix + "_mask" and so
+# on
+func _make_shade_mask(map: SubViewport, cells: int, blur: Vector2, prefix: String) -> SubViewport:
+	var mask = SubViewport.new()
+	mask.name = map.name + "Shade"
+	mask.size = Vector2i(cells * 2, cells)
+	mask.disable_3d = true
+	mask.transparent_bg = true
+	mask.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	var rect = ColorRect.new()
+	rect.size = Vector2(mask.size)
+	rect.material = ShaderMaterial.new()
+	rect.material.shader = SUN_SHADE_MASK_SHADER
+	rect.material.set_shader_parameter("map", map.get_texture())
+	rect.material.set_shader_parameter("map_reach", SUN_MAP_REACH)
+	rect.material.set_shader_parameter("blur_small", blur.x)
+	rect.material.set_shader_parameter("blur_large", blur.y)
+	mask.add_child(rect)
+	add_child(mask)
+	shaft_volume.material_override.set_shader_parameter(prefix + "_mask", mask.get_texture())
+	shaft_volume.material_override.set_shader_parameter(prefix + "_blur", blur.y)
+	mask.set_meta("prefix", prefix)
+	return mask
 
 
 # the vehicle is drawn into its own map, every frame, and not into the level's, which is drawn seldom: its meshes on
@@ -532,13 +667,46 @@ func _aim_depth_map(map: SubViewport, center: Vector3, down: Vector3, prefix: St
 	start += basis.x * (snapped.x - across.x) + basis.y * (snapped.y - across.y)
 	eye.global_transform = Transform3D(basis, start)
 	map.render_target_update_mode = SubViewport.UPDATE_ONCE
-	var column: ShaderMaterial = water_column.material_override
-	column.set_shader_parameter(prefix + "_matrix", eye.get_camera_projection() * Projection(eye.global_transform.affine_inverse()))
-	column.set_shader_parameter(prefix + "_start", start)
-	column.set_shader_parameter(prefix + "_right", basis.x)
-	column.set_shader_parameter(prefix + "_up", basis.y)
-	column.set_shader_parameter(prefix + "_span", eye.size)
-	column.set_shader_parameter(prefix + "_texel", texel)
+	_set_maps(prefix + "_matrix", eye.get_camera_projection() * Projection(eye.global_transform.affine_inverse()))
+	_set_maps(prefix + "_start", start)
+	_set_maps(prefix + "_right", basis.x)
+	_set_maps(prefix + "_up", basis.y)
+	_set_maps(prefix + "_span", eye.size)
+	_set_maps(prefix + "_texel", texel)
+	if shade_masks.has(map):
+		_draw_shade_mask(shade_masks[map], eye, center)
+
+
+# a shade mask drawn again, over its map as it is now aimed; the depths its channels are for, the level's below the
+# surface, the vehicle's below the vehicle
+func _draw_shade_mask(mask: SubViewport, eye: Camera3D, center: Vector3):
+	var vehicle = mask == shade_masks.get(vehicle_map)
+	var below = Globals.surface_altitude - center.y if vehicle else 0.0
+	var levels = (VEHICLE_SHADE_LEVELS if vehicle else SHADE_LEVELS) + Vector4.ONE * below
+	var top = (VEHICLE_SHADE_TOP if vehicle else SHADE_TOP) + below
+	var material: ShaderMaterial = mask.get_child(0).material
+	material.set_shader_parameter("map_start", eye.global_position)
+	material.set_shader_parameter("map_right", eye.global_basis.x)
+	material.set_shader_parameter("map_up", eye.global_basis.y)
+	material.set_shader_parameter("map_down", -eye.global_basis.z)
+	material.set_shader_parameter("map_span", eye.size)
+	material.set_shader_parameter("shade_levels", levels)
+	mask.render_target_update_mode = SubViewport.UPDATE_ONCE
+	var prefix: String = mask.get_meta("prefix")
+	var volume: ShaderMaterial = shaft_volume.material_override
+	volume.set_shader_parameter(prefix + "_matrix",
+			eye.get_camera_projection() * Projection(eye.global_transform.affine_inverse()))
+	volume.set_shader_parameter(prefix + "_span", eye.size)
+	volume.set_shader_parameter(prefix + "_levels", levels)
+	volume.set_shader_parameter(prefix + "_top", top)
+
+
+# a uniform of the sun's depth maps, for the water column pass, which reads them; the shafts' volume reads their shade
+# masks, and needs to know only whether they are on
+func _set_maps(parameter: String, value):
+	water_column.material_override.set_shader_parameter(parameter, value)
+	if shaft_volume and parameter == "sun_map_on":
+		shaft_volume.material_override.set_shader_parameter(parameter, value)
 
 
 # while the view is under the water: the level's map around and ahead of it, drawn again every half second at medium
@@ -554,7 +722,7 @@ func _update_sun_maps():
 		vehicle_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
 		sun_map_age = 1 << 20
 		vehicle_map_pose.origin = Vector3.INF
-		column.set_shader_parameter("sun_map_on", 0.0)
+		_set_maps("sun_map_on", 0.0)
 		return
 	var down = sun_down if sun_down.y < -0.2 else Vector3.DOWN
 	var ahead = -eye.global_basis.z
@@ -566,9 +734,11 @@ func _update_sun_maps():
 		sun_map_age = 0
 		sun_map_center = center
 		_aim_depth_map(sun_map, center, down, "sun_map")
-		column.set_shader_parameter("sun_map_bias", SUN_MAP_BIAS + SUN_MAP_SPAN / sun_map.size.x * 0.5)
+		_set_maps("sun_map_bias", SUN_MAP_BIAS + SUN_MAP_SPAN / sun_map.size.x * 0.5)
 	else:
 		sun_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
+		if shade_masks:
+			shade_masks[sun_map].render_target_update_mode = SubViewport.UPDATE_DISABLED
 	# the vehicle's, as soon as it has moved or turned a little (at medium, every other frame at most); while it holds
 	# still, as it was
 	var vehicle: Node3D = camera.get_parent()
@@ -581,7 +751,9 @@ func _update_sun_maps():
 		_aim_depth_map(vehicle_map, vehicle.global_position, down, "vehicle_map")
 	else:
 		vehicle_map.render_target_update_mode = SubViewport.UPDATE_DISABLED
-	column.set_shader_parameter("sun_map_direction", down)
+		if shade_masks:
+			shade_masks[vehicle_map].render_target_update_mode = SubViewport.UPDATE_DISABLED
+	_set_maps("sun_map_direction", down)
 	# the light the pass takes out where the sun is shaded, and what stays (linear, as Godot lights with them)
 	var direct = Vector3.ZERO
 	var toward = Vector3.UP
@@ -596,7 +768,7 @@ func _update_sun_maps():
 	column.set_shader_parameter("sun_direct", direct)
 	column.set_shader_parameter("sun_toward", toward)
 	column.set_shader_parameter("ambient_light", Vector3(ambient.r, ambient.g, ambient.b))
-	column.set_shader_parameter("sun_map_on", 1.0)
+	_set_maps("sun_map_on", 1.0)
 
 
 # a camera just above the water, looking up, that draws only what stands above it (ABOVE_WATER_LAYER) over a clear
