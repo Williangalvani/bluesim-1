@@ -36,7 +36,9 @@ extends Node
 # shadows are hidden while the view is under the water there, and shown above it and at low. Up close (within 12 m),
 # what is too small for the maps' texels (a blade of grass on the sand, a pebble, the ROV's skids) casts a short contact
 # shadow, from a few looks along the light in the depth picture (6 at medium, 8 at high, over 0.3 m).
-# Snell's window (scenery/shaders/underwater.gdshader) shows the sky it paints at low; from medium up, also what is
+# Snell's window (scenery/shaders/underwater.gdshader) is broken up at its rim by the ripples on the surface (a baked
+# seamless normal map laid twice over, drifting), which let the bright sky near the horizon through in white glints
+# past it, and mirror the water below between them; it shows the sky it paints at low; from medium up, also what is
 # above the water as a small camera at the surface above the view sees it, every other frame at medium (256 px),
 # every frame at high (320 px), only while the view is under the water and looks up enough to see the window.
 # At every quality floating hulls (the support boat's, group "boats") are lit from below under the water rather than
@@ -75,8 +77,10 @@ const VEHICLE_LAYER = 1 << 16
 # the vehicle's lights, which neither depth map draws
 const LIGHTS_LAYER = 1 << 15
 
-# the water's own glow looking level just under the surface (sRGB); Godot's fog gets it as it is at the camera's depth
-const SCATTER_COLOR = Color(0.05, 0.41, 0.52)
+# the water's own glow looking level just under the surface (sRGB), as a camera exposed for the water shows clear
+# tropical reef water 1-2 m down (a snorkeller's photo: teal, the green a little under the blue, next to no red);
+# Godot's fog gets it as it is at the camera's depth
+const SCATTER_COLOR = Color(0.045, 0.455, 0.555)
 # of the sun's light, how much shows as the bright haze toward it
 const SUN_HAZE = 0.6
 # water's refractive index, for the way the sunlight goes once in it
@@ -125,11 +129,23 @@ const HIDDEN_SHADOW_DISTANCE = 0.1
 # does (measured through each renderer's pipeline, quality low to high: the sky's top colour displays as above the water)
 const WINDOW_SKY_GAIN_COMPATIBILITY = Vector3(0.544, 0.530, 1.523)
 const WINDOW_SKY_GAIN = Vector3(1.043, 0.681, 1.145)
+# how much brighter the sky in Snell's window is than the sky above the water shows, overhead and at the window's rim,
+# where the horizon is: the camera under the water is exposed for the water, which is several times darker
+const WINDOW_TOP = 1.0
+const WINDOW_HORIZON = 3.5
 # Snell's window's view of what is above the water: degrees across, and tilted toward the view at most; m above the
 # water
 const SKY_VIEW_FOV = 140.0
 const SKY_VIEW_TILT = 20.0
 const SKY_VIEW_HEIGHT = 0.1
+# the ripples on the surface's underside (on top of the waves): a seamless picture of their slopes, px across, laid
+# twice over, each this many m across and drifting this way (m/s, about the phase speed of its waves); and their rms
+# slope along each way (Cox and Munk's for a light breeze of 2-3 m/s)
+const RIPPLES_PX = 256
+const RIPPLE_TILES = Vector2(2.6, 1.1)
+const RIPPLE_DRIFT_A = Vector2(0.21, 0.13)
+const RIPPLE_DRIFT_B = Vector2(-0.09, 0.16)
+const RIPPLE_SLOPE = 0.1
 # how bright the water column pass's caustics are
 const CAUSTICS = 1.3
 # the light shafts: at low, sheets of light on a grid of this many cells across round the camera
@@ -387,6 +403,33 @@ static func _shaft_spots() -> Array:
 	return [ImageTexture.create_from_image(image), float(total) / 255.0 / (size * size)]
 
 
+# the surface's ripples: a seamless fractal noise as their heights (each octave half as high and twice as fine, so the
+# slope is about the same at every scale, as it is over the short waves' range), as a normal map with its mipmaps;
+# and the rms of its slopes along each way, to scale them by
+static func _ripples() -> Array:
+	var noise = FastNoiseLite.new()
+	noise.seed = 1729
+	noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	noise.frequency = 6.0 / RIPPLES_PX
+	noise.fractal_type = FastNoiseLite.FRACTAL_FBM
+	noise.fractal_octaves = 2
+	noise.fractal_lacunarity = 2.0
+	noise.fractal_gain = 0.5
+	var image = noise.get_seamless_image(RIPPLES_PX, RIPPLES_PX)
+	image.convert(Image.FORMAT_RGBA8)
+	image.bump_map_to_normal_map(4.0)
+	# over every 7th pixel, enough for the rms
+	var sum = 0.0
+	var n = 0
+	var data = image.get_data()
+	for i in range(0, data.size(), 28):
+		var z = max(data[i + 2] / 127.5 - 1.0, 0.1)
+		sum += pow((data[i] / 127.5 - 1.0) / z, 2) + pow((data[i + 1] / 127.5 - 1.0) / z, 2)
+		n += 1
+	image.generate_mipmaps()
+	return [ImageTexture.create_from_image(image), sqrt(sum / n / 2.0)]
+
+
 # a cone along the lamp's light, narrow end at the lamp
 static func _beam(lamp: SpotLight3D) -> MeshInstance3D:
 	var cone = CylinderMesh.new()
@@ -485,6 +528,14 @@ func _find_suns():
 				else WINDOW_SKY_GAIN)
 	if sky_view:
 		_set_water("sky_view", sky_view.get_texture())
+	_set_water("window_top", WINDOW_TOP)
+	_set_water("window_horizon", WINDOW_HORIZON)
+	var ripples = _ripples()
+	_set_water("ripples", ripples[0])
+	_set_water("ripple_gain", RIPPLE_SLOPE / ripples[1])
+	_set_water("ripple_tiles", RIPPLE_TILES)
+	_set_water("ripple_drift_a", RIPPLE_DRIFT_A / RIPPLE_TILES.x)
+	_set_water("ripple_drift_b", RIPPLE_DRIFT_B / RIPPLE_TILES.y)
 	if quality >= Quality.MEDIUM:
 		_find_level_caustics()
 

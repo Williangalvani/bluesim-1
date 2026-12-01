@@ -102,11 +102,12 @@ float water_depth_at(float y) {
 }
 
 // the colour of the haze looking along dir (unit, world) from a point at depth: brighter toward the surface and the
-// sun, darker downward and deeper; the light it scatters comes from the water around the middle of the view, at most
+// sun, darker downward and deeper (the light in the water mostly comes down: from level, e^0.95 times as bright straight
+// up, e^-0.95 times straight down); the light it scatters comes from the water around the middle of the view, at most
 // 12 m away, so a short look down is not as dark as the deep
 vec3 water_haze(vec3 dir, float camera_depth, float d) {
 	float depth = max(camera_depth - dir.y * min(d, 12.0) * 0.5, 0.0);
-	float up = 0.7 + 0.6 * smoothstep(-0.7, 0.9, dir.y);
+	float up = 0.944 * exp(0.95 * dir.y);
 	float toward_sun = max(dot(dir, -water_sun_direction), 0.0);
 	vec3 sun = water_sun_color * (0.35 * pow(toward_sun, 6.0) + 0.6 * pow(toward_sun, 40.0));
 	return (water_scatter_color * up + sun) * water_light_at_depth(depth);

@@ -79,6 +79,17 @@ uniform vec3 sky_top = vec3(0.0513, 0.214, 0.6867);
 uniform vec3 sky_horizon = vec3(0.4799, 0.6422, 0.7874);
 uniform float sky_curve = 0.15;
 uniform vec3 sky_gain = vec3(1.0);
+// BlueSim: how much brighter than the sky above the water shows, the window's sky is overhead and at its rim (the
+// horizon), seen with the exposure of a camera under the water
+uniform float window_top = 1.0;
+uniform float window_horizon = 1.0;
+// BlueSim: the ripples on the underside, from a seamless normal map of them (scripts/fx/underwater_look.gd): what to
+// scale its slopes by, m across it in its two layers, and how fast each drifts (its widths per second)
+uniform sampler2D ripples : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform float ripple_gain = 0.0;
+uniform vec2 ripple_tiles = vec2(2.6, 1.1);
+uniform vec2 ripple_drift_a = vec2(0.0);
+uniform vec2 ripple_drift_b = vec2(0.0);
 
 // Vertex -> Fragment:
 varying float 	vertex_height;									// Height of the water surface
@@ -161,9 +172,15 @@ void fragment()
 	vec3 world_view = (INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz;
 	if (FRONT_FACING) {
 		// seen from below (BlueSim): the sky through Snell's window overhead, bright, with the sun in it, and outside
-		// it, past the critical angle, the water below mirrored by total internal reflection, darker; all of it rippled
-		// by the normal maps, and hazed with distance like the rest of the water (Godot's fog is off for this)
+		// it, past the critical angle, the water below mirrored by total internal reflection; all of it rippled
+		// by the normal maps and the ripples, and hazed with distance like the rest of the water (Godot's fog is off for this)
 		vec2 ripple = (normalmap.rg * 2.0 - 1.0) * 0.22;
+		// and the ripples' slopes, two layers drifting their own ways; the finer they are on screen the more the
+		// mipmaps average them out, as the eye does, so the far surface is the smoother mirror
+		vec2 at_xz = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xz;
+		vec3 ra = texture(ripples, at_xz / ripple_tiles.x + ripple_drift_a * TIME).rgb * 2.0 - 1.0;
+		vec3 rb = texture(ripples, at_xz.yx / ripple_tiles.y + ripple_drift_b * TIME).rgb * 2.0 - 1.0;
+		ripple += (ra.xy / max(ra.z, 0.1) + rb.yx / max(rb.z, 0.1)) * ripple_gain * 0.7071;
 		// the surface's normal, facing down into the water
 		vec3 n = normalize(vec3(ripple.x, -1.0, ripple.y));
 		vec3 to_camera = normalize(world_view);
@@ -173,16 +190,19 @@ void fragment()
 		// how much of the light from above comes through: Fresnel on the air side of the window, none past it
 		float sin_t = 1.33 * sqrt(max(1.0 - cos_i * cos_i, 0.0));
 		float cos_t = sqrt(max(1.0 - sin_t * sin_t, 0.0));
-		float transmitted = (1.0 - (0.02 + 0.98 * pow(1.0 - cos_t, 5.0))) * smoothstep(1.0, 0.97, sin_t);
+		float transmitted = (1.0 - (0.02 + 0.98 * pow(1.0 - cos_t, 5.0))) * smoothstep(1.0, 0.93, sin_t);
 		// the sky, as the camera sees it out of the water (its procedural sky: pale at the horizon, blue overhead, as
 		// bright), and the sun's disc and glare where it is in the air
 		vec3 to_sun_water = -water_sun_direction;
 		vec2 sun_across = to_sun_water.xz * 1.33;
 		vec3 to_sun = vec3(sun_across.x, sqrt(max(1.0 - dot(sun_across, sun_across), 0.0)), sun_across.y);
 		vec3 sky_dir = normalize(through + vec3(0.0, 0.001, 0.0));
-		// as the procedural sky does: the top's colour but near the horizon (0 there, 1 overhead)
+		// as the procedural sky does: the top's colour but near the horizon (0 there, 1 overhead). The sky is a few
+		// times brighter than the water the camera's exposure is set for: overhead it keeps its blue (sky_gain), the
+		// pale horizon, brighter still and squeezed into the window's rim, burns to white
 		float elevation = 1.0 - acos(clamp(sky_dir.y, 0.0, 1.0)) / (PI * 0.5);
-		vec3 sky = mix(sky_horizon, sky_top, clamp(1.0 - pow(1.0 - elevation, 1.0 / sky_curve), 0.0, 1.0)) * sky_gain;
+		vec3 sky = mix(sky_horizon * window_horizon, sky_top * sky_gain * window_top,
+				clamp(1.0 - pow(1.0 - elevation, 1.0 / sky_curve), 0.0, 1.0));
 		float sun_dot = max(dot(sky_dir, to_sun), 0.0);
 		sky += vec3(1.0, 0.95, 0.85) * (8.0 * pow(sun_dot, 400.0) + 0.8 * pow(sun_dot, 12.0));
 		// what stands above the water, where the view through the window meets it: seen from the camera at the surface,
@@ -210,7 +230,7 @@ void fragment()
 		// the slopes just outside it
 		float crest = normalmap.r * normalmap.g;
 		sky *= 0.8 + 0.5 * crest;
-		below *= 0.65 + 1.1 * crest * crest;
+		below *= 0.85 + 0.6 * crest * crest;
 		float rim = smoothstep(0.9, 1.0, sin_t) * (1.0 - smoothstep(1.0, 1.12, sin_t));
 		below += vec3(0.3, 0.6, 0.7) * rim * (0.1 + 0.4 * crest);
 		vec3 surface_color = mix(below, sky, transmitted);
