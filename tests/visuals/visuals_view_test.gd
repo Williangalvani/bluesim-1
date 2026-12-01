@@ -9,9 +9,12 @@ extends Node
 ## sky through Snell's window from just under the surface and the sky above the water, the water as in a snorkeller's
 ## photo of a clear reef (1.5 m down toward the reef, 12 degrees up and level), the light shafts (looking up
 ## toward the sun at three depths, the darker column under the boat, a long level view to the visibility, and a short
-## sequence of frames 0.1 s apart as they wander and flicker with the waves), a short sequence of consecutive
-## frames while the camera glides over shadows (for the shimmer of shadow edges), then the average frame time over a few
-## seconds at one pose. Prints VISUALS lines (`VISUALS shot NAME ...` once each image is on screen, `VISUALS fps=...`).
+## sequence of frames 0.1 s apart as they wander and flicker with the waves), the bubbles a ventilating thruster blows
+## onto the camera's dome for 2.5 s and over the seconds after (frames 0.4 s apart with the ROV held still, 30 degrees
+## up, the same again 0.05 s apart from 4.75 s on as some come off and rise, then 0.25 s apart level with it going forward
+## once the blowing stops, the same bubbles each run), a short sequence of consecutive frames while the camera glides over
+## shadows (for the shimmer of shadow edges), then the average frame time over a few seconds at one pose, also with the
+## dome covered in bubbles. Prints VISUALS lines (`VISUALS shot NAME ...` once each image is on screen, `VISUALS fps=...`).
 ## For repeatable images run it with `--fixed-fps 60`, so the shaders' TIME and the particles advance by the same step
 ## every frame, and every pose waits a fixed number of frames.
 ## Args after `--`: out=DIR (default user://visuals; native only, the web driver takes its own screenshots), hold=S (stop
@@ -19,7 +22,7 @@ extends Node
 ## those poses), freeenv=world (the free camera shows the level's WorldEnvironment, like BlueSim's third-person camera,
 ## instead of the ROV camera's environment), nofps (skip the frame time measurement), fps_s=S (measure for S s, default 3),
 ## glide=N (frames in the shimmer sequence, default 36; 0 skips it), shafts=N (frames in the shafts' sequence, default 8;
-## 0 skips it).
+## 0 skips it), bubbles=N (frames in the dome bubbles' sequence with the ROV still, default 15; 0 skips both).
 var rov: RigidBody3D
 var cam: Camera3D
 var ext: Camera3D
@@ -32,6 +35,10 @@ var measure_fps := true
 var fps_s := 3.0
 var glide_frames := 36
 var shaft_frames := 8
+var bubble_frames := 15
+var bubbles: GPUParticles3D
+var blower: Blower
+var moving := Vector3.ZERO  # m/s, the ROV going along, for the moving bubbles' sequence
 var gliding := false
 var hold: Transform3D
 var holding := false
@@ -53,6 +60,26 @@ const SUN_YAW = -65.0
 # the photo-matching shots: where from, and which way
 const MATCH_FROM = Vector3(-14.0, 2.03, -10.0)
 const MATCH_YAW = 12.0
+# the dome bubbles' sequences: 1.5 m down, toward the work pad and the wreck, blown on for this long
+const BUBBLES_FROM = Vector3(-6.0, 2.03, 0.0)
+const BUBBLES_BLOW_S = 2.5
+const BUBBLES_SEED = 7
+
+
+# keeps the thrusters' bubbles blowing onto the dome while on, after the vehicle's own physics step, which stops them
+# when its thrusters take in no air
+class Blower:
+	extends Node
+	var bubbles: GPUParticles3D
+	var on := false
+
+	func _init(dome_bubbles: GPUParticles3D):
+		bubbles = dome_bubbles
+		process_physics_priority = 100
+
+	func _physics_process(_delta):
+		if on:
+			bubbles.blow(1.0)
 
 
 func _enter_tree():
@@ -69,6 +96,7 @@ func _enter_tree():
 		if a.begins_with("fps_s="): fps_s = float(a.substr(6))
 		if a.begins_with("glide="): glide_frames = int(a.substr(6))
 		if a.begins_with("shafts="): shaft_frames = int(a.substr(7))
+		if a.begins_with("bubbles="): bubble_frames = int(a.substr(8))
 	if not web:
 		DirAccess.make_dir_recursive_absolute(out)
 
@@ -83,6 +111,10 @@ func _ready():
 	rov.freeze_mode = RigidBody3D.FREEZE_MODE_KINEMATIC; rov.freeze = true
 	cam = rov.get_node("Camera3D")
 	cam_offset = rov.global_transform.affine_inverse() * cam.global_position
+	bubbles = cam.get_node_or_null("DomeBubbles")
+	if bubbles:
+		blower = Blower.new(bubbles)
+		add_child(blower)
 	level = base.get_node_or_null("custom_level")
 	print("VISUALS renderer=%s driver=%s adapter=%s delta=%.5f surface=%.3f size=%s" % [RenderingServer.get_current_rendering_method(),
 		RenderingServer.get_current_rendering_driver_name(), RenderingServer.get_video_adapter_name(), get_process_delta_time(),
@@ -282,6 +314,7 @@ func _run():
 	await _pose("match_level", MATCH_FROM, MATCH_YAW, 0)
 	_tether_visible(true)
 	await _shafts()
+	await _bubbles()
 	if glide_frames > 0 and (not only.size() or "glide" in only):
 		await _glide()
 	if measure_fps:
@@ -321,6 +354,50 @@ func _shafts():
 	await _wait(SETTLE_FRAMES)
 	for i in shaft_frames:
 		await _shot("rov_shafts_anim_%02d" % i, 6 if i > 0 else 0)
+
+
+# the bubbles a ventilating thruster blows onto the dome for BUBBLES_BLOW_S, the same ones each run: with the ROV
+# held still 30 degrees up, where the dome faces up enough for them to come off in view, frames 0.4 s apart from 0.4 s
+# after the bubbles start, as they land, creep, slide, come off and rise; the same bubbles again, frames 0.05 s apart
+# from 4.75 s on, as a few come off and rise out of view within a few tenths of a second, as fast as such bubbles rise; then
+# again level with the ROV going forward at 0.3 m/s from when the blowing stops, frames 0.25 s apart, as the water
+# going past sweeps them
+func _bubbles():
+	if bubble_frames <= 0 or not bubbles:
+		return
+	var blown = int(BUBBLES_BLOW_S * 60)
+	# name, pitch (degrees), speed (m/s), frame of the first shot, frames between shots, shots
+	for run in [["bubbles", 30, 0.0, 24, 24, bubble_frames], ["bubbles_rise", 30, 0.0, 285, 3, 12],
+			["bubbles_move", 0, 0.3, blown, 15, 8]]:
+		if only.size() and not run[0] in only:
+			continue
+		_place(run[0], BUBBLES_FROM, 0, run[1])
+		await get_tree().physics_frame
+		_restart_particles()
+		await _wait(SETTLE_FRAMES)
+		bubbles.use_fixed_seed = true
+		bubbles.seed = BUBBLES_SEED
+		bubbles.restart()
+		blower.on = true
+		var frame := 0
+		for i in run[5]:
+			var at = run[3] + i * run[4]
+			while frame < at:
+				await get_tree().process_frame
+				frame += 1
+				# by the frames drawn, not the physics ticks, which go on while the web driver takes its screenshots
+				hold.origin += moving * get_process_delta_time()
+				rov.global_transform = hold
+				if frame == blown:
+					blower.on = false
+					var ahead = -cam.global_basis.z
+					moving = Vector3(ahead.x, 0, ahead.z).normalized() * run[2]
+			await _shot("rov_%s_%02d" % [run[0], i], 0)
+		blower.on = false
+		moving = Vector3.ZERO
+		bubbles.emitting = false
+		bubbles.restart()
+		bubbles.emitting = false
 
 
 # a pose by the support boat, wherever the level has it and however it heads (4 m long, its stern 2 m from its middle):
@@ -436,6 +513,16 @@ func _fps():
 	await _wait(10)
 	r = await _measure(true)
 	print("VISUALS fps_moving=%.1f frame_ms=%.2f frames=%d seconds=%.2f (the ROV moving 1 cm a frame)" % [r[0], r[1], r[2], r[3]])
+	if bubbles:
+		# the thrusters blowing bubbles onto the dome, for 3 s before and all along
+		blower.on = true
+		await _wait(180)
+		r = await _measure()
+		print("VISUALS fps_bubbles=%.1f frame_ms=%.2f frames=%d seconds=%.2f (bubbles blown onto the dome)" % [r[0], r[1], r[2], r[3]])
+		blower.on = false
+		bubbles.emitting = false
+		bubbles.restart()
+		bubbles.emitting = false
 	if not web: DisplayServer.window_set_vsync_mode(vsync)
 
 
