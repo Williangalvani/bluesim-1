@@ -1,37 +1,29 @@
 extends GPUParticles3D
-# Bubbles from the thrusters' wash that stick to the camera's dome, staying put however the vehicle moves until they
-# pop
+# Bubbles from the thrusters' wash that land on the camera's dome and stay there however the vehicle moves, growing a
+# little, until they creep and slide along it, up with their buoyancy or out with the water going past, and come off it
+# to rise as free bubbles in the water (scripts/fx/dome_bubble_life.gdshader)
 
 const BUBBLE_SHADER = preload("res://scripts/fx/dome_bubble.gdshader")
+const LIFE_SHADER = preload("res://scripts/fx/dome_bubble_life.gdshader")
 const DOME_DISTANCE = 0.055  # m, from the camera, just past its near plane
-const RADIUS = 0.0065  # m, of the biggest bubble before process_material's scale
+const RADIUS = 0.00325  # m, of the biggest bubble before its scale
 const SUN_ENERGY = 0.75  # the sun's light_energy at which the glints are as bright as the shader draws them
 const SUN_SEARCH_INTERVAL = 1.0  # s, between searches for the sun while there is none
+const FLOW_SMOOTHING = 0.15  # s, over which the camera's velocity is followed, for the water going past the dome
 
 # the scene's sun, which the glints are of, searched for again if it goes
 var _sun: DirectionalLight3D
 var _sun_search_wait := 0.0  # s, until the next search for the sun
+var _last_position := Vector3.INF
+var _flow := Vector3.ZERO  # m/s, the water's velocity past the camera
 
 
 func _init():
 	name = "DomeBubbles"
-	process_material = ParticleProcessMaterial.new()
-	# a patch of the dome the size of the camera's view, which from the camera looks the same as the curved dome
-	process_material.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
-	process_material.emission_box_extents = Vector3(0.08, 0.04, 0.002)
-	process_material.initial_velocity_min = 0
-	process_material.initial_velocity_max = 0
-	process_material.gravity = Vector3.ZERO
-	process_material.lifetime_randomness = 0.6
-	process_material.scale_min = 0.1
-	process_material.scale_max = 0.35
-	var pop = Curve.new()
-	pop.add_point(Vector2(0, 0))
-	pop.add_point(Vector2(0.05, 1))
-	pop.add_point(Vector2(0.9, 1))
-	pop.add_point(Vector2(1, 0))
-	process_material.scale_curve = CurveTexture.new()
-	process_material.scale_curve.curve = pop
+	process_material = ShaderMaterial.new()
+	process_material.shader = LIFE_SHADER
+	process_material.set_shader_parameter("dome_distance", DOME_DISTANCE)
+	process_material.set_shader_parameter("radius", RADIUS)
 	var material = ShaderMaterial.new()
 	material.shader = BUBBLE_SHADER
 	# after the water and the light shafts (priority 1), which are further away
@@ -41,15 +33,19 @@ func _init():
 	draw_pass_1 = QuadMesh.new()
 	draw_pass_1.size = Vector2(2 * RADIUS, 2 * RADIUS)
 	draw_pass_1.material = material
+	# in the camera's frame, which the shader moves the free ones in against the camera's motion
 	local_coords = true
-	amount = 64
-	lifetime = 8.0
+	# a step every frame, at the camera's transform that frame
+	fixed_fps = 0
+	interpolate = false
+	amount = 80
+	# longer than a bubble stays on the dome and then rises in view
+	lifetime = 10.0
 	emitting = false
-	# in front of the camera it is a child of
-	position = Vector3(0, 0, -DOME_DISTANCE)
 
 
 func _process(delta):
+	_follow_camera(delta)
 	var material = draw_pass_1.material as ShaderMaterial if draw_pass_1 else null
 	if not material or not is_visible_in_tree():
 		return
@@ -75,6 +71,18 @@ func _process(delta):
 		colour = hue / peak * energy if peak > 0.0 else Vector3.ZERO
 	material.set_shader_parameter("light_direction", direction)
 	material.set_shader_parameter("light_colour", colour)
+
+
+# where the camera is this frame, and how fast the water goes past it
+func _follow_camera(delta: float):
+	var at = global_transform
+	if _last_position.is_finite() and delta > 0.0:
+		var velocity = (at.origin - _last_position) / delta
+		_flow = _flow.lerp(-velocity, 1.0 - exp(-delta / FLOW_SMOOTHING))
+	_last_position = at.origin
+	process_material.set_shader_parameter("camera_transform", Projection(at))
+	process_material.set_shader_parameter("to_camera", Projection(at.affine_inverse()))
+	process_material.set_shader_parameter("water_flow", _flow)
 
 
 # the first sun shining in the scene, if there is one
