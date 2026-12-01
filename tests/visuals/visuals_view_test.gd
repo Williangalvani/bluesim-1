@@ -6,7 +6,8 @@ extends Node
 ## from beside it and from far off, the ROV's from a free camera above it, under rock overhangs, the lamps at depth), how
 ## far the view goes (a black and a white post on open sand 10, 20 and 30 m ahead of the ROV camera, with where they are
 ## on the image, `VISUALS target ...`, for their contrast), the
-## sky through Snell's window from just under the surface and the sky above the water, the light shafts (looking up
+## sky through Snell's window from just under the surface and the sky above the water, the water as in a snorkeller's
+## photo of a clear reef (1.5 m down toward the reef, 12 degrees up and level), the light shafts (looking up
 ## toward the sun at three depths, the darker column under the boat, a long level view to the visibility, and a short
 ## sequence of frames 0.1 s apart as they wander and flicker with the waves), a short sequence of consecutive
 ## frames while the camera glides over shadows (for the shimmer of shadow edges), then the average frame time over a few
@@ -49,6 +50,9 @@ const POST_SIZE = Vector3(1.0, 3.0, 1.0)
 const POST_GAP = 1.8
 # the light shafts: the sun, seen from in the water, at yaw -65 (toward +x+z), 70 degrees up
 const SUN_YAW = -65.0
+# the photo-matching shots: where from, and which way
+const MATCH_FROM = Vector3(-14.0, 2.03, -10.0)
+const MATCH_YAW = 12.0
 
 
 func _enter_tree():
@@ -270,11 +274,26 @@ func _run():
 	await _pose("sky_lookup", Vector3(-3.0, s - 0.4, 3.5), 170, 35, SETTLE_FRAMES, Vector3(1.5, -0.5, 1.5), Vector3(-3.0, 1.2, -1.0))
 	if not only.size() or "sky_above" in only:
 		await _pose("sky_above", Vector3(-3.0, s + 0.5, 3.5), 170, 15, 480)
+	# the look of the water as in a snorkeller's photo of a clear reef: 1.5 m down, over the sand toward the reef, its
+	# rocks at the lower right, 12 degrees up (the surface's underside across the top, the blue below it) and level;
+	# without the tether, which the photo has none of and which runs across the view from here to the boat
+	_tether_visible(false)
+	await _pose("match_up", MATCH_FROM, MATCH_YAW, 12)
+	await _pose("match_level", MATCH_FROM, MATCH_YAW, 0)
+	_tether_visible(true)
 	await _shafts()
 	if glide_frames > 0 and (not only.size() or "glide" in only):
 		await _glide()
 	if measure_fps:
 		await _fps()
+
+
+# shows or hides the tether's meshes (what draws it only; it goes on being simulated)
+func _tether_visible(on: bool):
+	for n in get_tree().root.find_children("*", "MeshInstance3D", true, false):
+		var p = n.get_parent()
+		if p and p.get_script() and "tether" in p.get_script().resource_path:
+			n.visible = on
 
 
 # the light shafts: looking up toward the sun 1.5, 4 and 6.5 m down over the open sand by the work pad; beside the
