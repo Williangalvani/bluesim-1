@@ -43,6 +43,8 @@ var camera_tilt = 0.0  # degrees
 var thruster_bubbles = []
 # the most air any thruster took in this physics tick, from 0 to 1
 var ventilation = 0.0
+# N, the thrust each thruster last gave (by node), for the water they throw (scripts/fx/fish_schools.gd)
+var thrust_out = {}
 
 @onready var ljoint = get_tree().get_root().find_child("ljoint", true, false)
 @onready var rjoint = get_tree().get_root().find_child("rjoint", true, false)
@@ -271,6 +273,7 @@ func apply_thrust(thruster: Node3D, force: float):
 	var immersion = clamp((Globals.surface_altitude - thruster.global_position.y) / VENTILATION_DEPTH, 0, 1)
 	# the thruster nodes are scaled to fit their meshes, which must not scale the force too
 	self.add_force_local(thruster.transform.basis.x.normalized() * force * immersion, thruster.position)
+	thrust_out[thruster] = force * immersion
 	# out of the water there is nothing to carry the air off as bubbles, and from half throttle on a ventilating
 	# propeller is already churning in as much air as it can
 	if immersion > 0:

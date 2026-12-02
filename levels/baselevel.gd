@@ -3,6 +3,7 @@ extends Control
 # in metres; the water fog hides anything further away, and each shadow split redraws every multimesh whole
 const SUN_SHADOW_DISTANCE = 30
 const LEVEL_GOD_RAYS = preload("res://scripts/fx/level_god_rays.gdshader")
+const FishSchools = preload("res://scripts/fx/fish_schools.gd")
 # m under BlueSim's surface where whatever grows up from a level's seabed ends at the most (the waves' troughs are a few
 # cm down, and the water's underside must not cut through it)
 const PLANT_CLEARANCE = 0.35
@@ -57,6 +58,9 @@ func _ready():
 		add_child(load("res://rope/tether_bench.gd").new())
 	elif _tether_bench_requested("spoolbench"):
 		add_child(load("res://rope/spool_bench.gd").new())
+	elif Globals.active_level != "res://levels/pool.tscn" and FishSchools.requested_count() != 0:
+		# schools of reef fish round where the vehicle starts (?fish=0: none)
+		add_child(FishSchools.new())
 
 
 # a level's light shafts (the reef's UnderwaterFX/GodRays) start at the surface it was built with, and were drawn before
