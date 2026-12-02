@@ -14,7 +14,11 @@ extends Node
 ## up, the same again 0.05 s apart from 4.75 s on as some come off and rise, then 0.25 s apart level with it going forward
 ## once the blowing stops, the same bubbles each run), a short sequence of consecutive frames while the camera glides over
 ## shadows (for the shimmer of shadow edges), then the average frame time over a few seconds at one pose, also with the
-## dome covered in bubbles. Prints VISUALS lines (`VISUALS shot NAME ...` once each image is on screen, `VISUALS fps=...`).
+## dome covered in bubbles; the fish schools (scripts/fx/fish_schools.gd, started again with a fixed seed for each):
+## the damselfish over the reef from 3.5 m off, a close-up of a few of them, and the vehicle driving at 0.8 m/s into
+## the fusiliers' school, frames 0.5 s apart from the vehicle camera with a free camera beside and above after each, as
+## they flee, split round it and close up behind; and the frame time with a school in view. Prints VISUALS lines
+## (`VISUALS shot NAME ...` once each image is on screen, `VISUALS fps=...`).
 ## For repeatable images run it with `--fixed-fps 60`, so the shaders' TIME and the particles advance by the same step
 ## every frame, and every pose waits a fixed number of frames.
 ## Args after `--`: out=DIR (default user://visuals; native only, the web driver takes its own screenshots), hold=S (stop
@@ -22,7 +26,10 @@ extends Node
 ## those poses), freeenv=world (the free camera shows the level's WorldEnvironment, like BlueSim's third-person camera,
 ## instead of the ROV camera's environment), nofps (skip the frame time measurement), fps_s=S (measure for S s, default 3),
 ## glide=N (frames in the shimmer sequence, default 36; 0 skips it), shafts=N (frames in the shafts' sequence, default 8;
-## 0 skips it), bubbles=N (frames in the dome bubbles' sequence with the ROV still, default 15; 0 skips both).
+## 0 skips it), bubbles=N (frames in the dome bubbles' sequence with the ROV still, default 15; 0 skips both),
+## fishshots=N (frames in the fish's flee sequence, default 10; 0 skips the fish poses). fish=N is the schools' own.
+## only=fish_video: the fish in real time for a screencast (run it without --fixed-fps, hold=0), no shots, a
+## `VISUALS mark NAME` line as each part starts.
 var rov: RigidBody3D
 var cam: Camera3D
 var ext: Camera3D
@@ -36,6 +43,7 @@ var fps_s := 3.0
 var glide_frames := 36
 var shaft_frames := 8
 var bubble_frames := 15
+var fish_frames := 10
 var bubbles: GPUParticles3D
 var blower: Blower
 var moving := Vector3.ZERO  # m/s, the ROV going along, for the moving bubbles' sequence
@@ -64,6 +72,15 @@ const MATCH_YAW = 12.0
 const BUBBLES_FROM = Vector3(-6.0, 2.03, 0.0)
 const BUBBLES_BLOW_S = 2.5
 const BUBBLES_SEED = 7
+# the fish schools' seed, for the fish poses; the poses: name, the ROV camera, what it looks at and where the school
+# is put (the damselfish live round (5.1, -7.9) at the reef's east end, the fusiliers round (2, 1) over the sand),
+# which school; where the vehicle starts its drive into the fusiliers, heading +x
+const FISH_SEED = 11
+const FISH_POSES = [["fish_reef", Vector3(2.6, -0.2, -4.8), Vector3(4.6, -0.6, -7.0), "chromis"],
+		["fish_close", Vector3(3.9, -0.7, -6.4), Vector3(4.7, -0.9, -7.4), "chromis"]]
+const FISH_FLEE_FROM = Vector3(-3.0, -1.3, 1.0)
+# where the fusiliers are put for the drive, 5 m ahead of it
+const FISH_FLEE_SCHOOL = Vector3(2.0, -1.3, 1.0)
 
 
 # keeps the thrusters' bubbles blowing onto the dome while on, after the vehicle's own physics step, which stops them
@@ -97,6 +114,7 @@ func _enter_tree():
 		if a.begins_with("glide="): glide_frames = int(a.substr(6))
 		if a.begins_with("shafts="): shaft_frames = int(a.substr(7))
 		if a.begins_with("bubbles="): bubble_frames = int(a.substr(8))
+		if a.begins_with("fishshots="): fish_frames = int(a.substr(10))
 	if not web:
 		DirAccess.make_dir_recursive_absolute(out)
 
@@ -315,6 +333,8 @@ func _run():
 	_tether_visible(true)
 	await _shafts()
 	await _bubbles()
+	await _fish()
+	await _fish_video()
 	if glide_frames > 0 and (not only.size() or "glide" in only):
 		await _glide()
 	if measure_fps:
@@ -398,6 +418,113 @@ func _bubbles():
 		bubbles.emitting = false
 		bubbles.restart()
 		bubbles.emitting = false
+
+
+# the fish schools, each pose from the same start (seed FISH_SEED, 20 s of swimming before it, then the school moved
+# whole to where the pose looks), the poses fixed (the same without the schools, for the shots before them): the
+# damselfish over the coral heads at the reef's east end, from 4 m off on the side toward where the vehicle starts, a
+# little above them; a close-up of them from 1.3 m off; the vehicle driving at 0.8 m/s along +x into the fusiliers 5 m
+# ahead of it over the sand by the work pad (by the frames drawn, as the bubbles' sequence), frames 0.5 s apart from
+# 1.5 s on, each followed by the free camera's view from beside and above the vehicle's way
+func _fish():
+	if fish_frames <= 0:
+		return
+	var fish = get_tree().root.find_child("FishSchools", true, false)
+	if fish:
+		while not fish.ready_to_swim:
+			await get_tree().process_frame
+	for p in FISH_POSES:
+		if only.size() and not p[0] in only:
+			continue
+		if fish:
+			fish.reset(FISH_SEED)
+			fish.gather(p[3], p[2])
+		var d: Vector3 = p[2] - p[1]
+		await _pose(p[0], p[1], rad_to_deg(atan2(-d.z, d.x)), rad_to_deg(atan2(d.y, Vector2(d.x, d.z).length())), 60,
+				Vector3(-d.z, 0.0, d.x).normalized() * 2.5 + Vector3(0, 1.2, 0) - d.normalized() * 1.0, d)
+	if only.size() and not "fish_flee" in only:
+		return
+	if fish:
+		fish.reset(FISH_SEED)
+		fish.gather("fusilier", FISH_FLEE_SCHOOL)
+	var way = Vector3.RIGHT
+	var side = Vector3(0, 0, 1)
+	_place("fish_flee", FISH_FLEE_FROM, 0, 0)
+	await get_tree().physics_frame
+	_restart_particles()
+	var frame := 0
+	moving = way * 0.8
+	for i in fish_frames:
+		var at = 90 + i * 30
+		while frame < at:
+			await get_tree().process_frame
+			frame += 1
+			hold.origin += moving * get_process_delta_time()
+			rov.global_transform = hold
+		ext.current = false
+		cam.current = true
+		await _shot("rov_fish_flee_%02d" % i, 0)
+		_free_at(cam.global_position + side * 3.0 + Vector3(0, 2.0, 0) - way * 0.5, cam.global_position + way * 2.0)
+		await _shot("free_fish_flee_%02d" % i, 1)
+		frame += 1
+		hold.origin += moving * get_process_delta_time()
+		rov.global_transform = hold
+	moving = Vector3.ZERO
+
+
+# the fish in real time (only=fish_video), each part from the same start (seed FISH_SEED) with its school moved whole to
+# where it looks: the ROV camera gliding past the damselfish over the coral heads at 0.2 m/s; the vehicle driving at
+# 0.8 m/s along +x into the fusiliers and 3 m past them, from its camera, then again from a free camera standing
+# beside their school and above it as they split round it and close up behind; a few damselfish close up (the free
+# camera's view narrowed to 22 degrees from 1.3 m off, the vehicle hovering behind it)
+func _fish_video():
+	if not "fish_video" in only:
+		return
+	var fish = get_tree().root.find_child("FishSchools", true, false)
+	if fish == null:
+		return
+	while not fish.ready_to_swim:
+		await get_tree().process_frame
+	var reef: Vector3 = FISH_POSES[0][2]
+	await _video_part(fish, "video_reef", "chromis", reef, Vector3(1.9, -0.3, -4.2), Vector3(3.1, -0.4, -5.0), reef, 7.0)
+	var end = FISH_FLEE_FROM + Vector3.RIGHT * 8.8
+	var ahead = FISH_FLEE_FROM + Vector3.RIGHT * 50.0
+	await _video_part(fish, "video_drive_rov", "fusilier", FISH_FLEE_SCHOOL, FISH_FLEE_FROM, end, ahead, 11.0)
+	await _video_part(fish, "video_drive_free", "fusilier", FISH_FLEE_SCHOOL, FISH_FLEE_FROM, end, ahead, 11.0,
+			FISH_FLEE_SCHOOL + Vector3(-0.5, 1.1, 3.8), 52.0)
+	var close_from: Vector3 = FISH_POSES[1][1]
+	var close_at: Vector3 = FISH_POSES[1][2]
+	var behind = close_from - (close_at - close_from).normalized() * 1.2
+	await _video_part(fish, "video_close", "chromis", close_at, behind, behind, close_at, 6.0, close_from, 22.0)
+
+
+# a part of the fish video: the schools started again, `kind`'s moved to `at`, the ROV camera going from `from` to `to`
+# in `seconds` (real time) looking at `look`; the free camera's view instead from `free_from` (at the school), if given
+func _video_part(fish: Node, name: String, kind: String, at: Vector3, from: Vector3, to: Vector3, look: Vector3,
+		seconds: float, free_from := Vector3.INF, free_fov := 70.0):
+	fish.reset(FISH_SEED)
+	fish.gather(kind, at)
+	_place(name, from, 0, 0)
+	_aim(from, look)
+	if free_from.is_finite():
+		ext.fov = free_fov
+		_free_at(free_from, at)
+	await _wait(30)
+	print("VISUALS mark ", name)
+	var t = 0.0
+	while t < seconds:
+		await get_tree().process_frame
+		t += get_process_delta_time()
+		_aim(from.lerp(to, min(t / seconds, 1.0)), look)
+	ext.fov = 70
+
+
+# the ROV camera at pos, looking at look
+func _aim(pos: Vector3, look: Vector3):
+	var d = look - pos
+	var b = Basis.from_euler(Vector3(-atan2(d.y, Vector2(d.x, d.z).length()), atan2(-d.z, d.x) + PI / 2, 0), EULER_ORDER_YXZ)
+	hold = Transform3D(b, pos - b * cam_offset)
+	rov.global_transform = hold
 
 
 # a pose by the support boat, wherever the level has it and however it heads (4 m long, its stern 2 m from its middle):
@@ -502,7 +629,7 @@ func _fps():
 	if not web: DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 	await _wait(10)
 	var r = await _measure()
-	print("VISUALS fps=%.1f frame_ms=%.2f frames=%d seconds=%.2f pose=rov_mid_h vsync=%s" % [r[0], r[1], r[2], r[3], "off" if not web else "browser"])
+	print("VISUALS fps=%.1f frame_ms=%.2f frames=%d seconds=%.2f pose=rov_mid_h vsync=%s%s" % [r[0], r[1], r[2], r[3], "off" if not web else "browser", _fish_cpu()])
 	var root_vp = get_viewport()
 	var was = root_vp.disable_3d
 	root_vp.disable_3d = true
@@ -523,11 +650,29 @@ func _fps():
 		bubbles.emitting = false
 		bubbles.restart()
 		bubbles.emitting = false
+	# a school in view (the damselfish's pose)
+	var d: Vector3 = FISH_POSES[0][2] - FISH_POSES[0][1]
+	_place("fps_fish", FISH_POSES[0][1], rad_to_deg(atan2(-d.z, d.x)), rad_to_deg(atan2(d.y, Vector2(d.x, d.z).length())))
+	await _wait(60)
+	r = await _measure()
+	print("VISUALS fps_fish=%.1f frame_ms=%.2f frames=%d seconds=%.2f (the damselfish's school in view)%s" % [r[0], r[1], r[2], r[3], _fish_cpu()])
 	if not web: DisplayServer.window_set_vsync_mode(vsync)
+
+
+# the schools' own time on the CPU over the last measure, ms a frame (" fish_cpu_ms=..."), if there are any
+func _fish_cpu() -> String:
+	var fish = get_tree().root.find_child("FishSchools", true, false)
+	if fish == null or fish.cpu_frames == 0:
+		return ""
+	return " fish_cpu_ms=%.3f" % [fish.cpu_usec / 1000.0 / fish.cpu_frames]
 
 
 # move: the ROV goes 1 cm a frame, to and fro, as what follows it (its shadow) is drawn again when it moves
 func _measure(move := false) -> Array:
+	var fish = get_tree().root.find_child("FishSchools", true, false)
+	if fish:
+		fish.cpu_usec = 0
+		fish.cpu_frames = 0
 	var t0 = Time.get_ticks_usec()
 	var n = 0
 	var from = hold
