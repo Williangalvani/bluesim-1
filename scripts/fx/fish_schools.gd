@@ -2,8 +2,8 @@ extends Node3D
 # Schools of small reef fish round where the vehicle starts (levels/baselevel.gd adds this to custom levels): Reynolds'
 # boids, each fish steering by what its nearest neighbours do (keeping apart, swimming the way they swim, keeping
 # with them), a few schools of a few species, each its own MultiMesh (one draw), drawn with scripts/fx/fish.gdshader on
-# a mesh made in code (scripts/fx/fish_mesh.gd). Visual only: no physics bodies, no forces on anything, and nothing the
-# Ping360 (physics rays) can see.
+# 3d-modeller's models of them (imports/fish/*.glb, loaded by scripts/fx/fish_mesh.gd). Visual only: no physics bodies,
+# no forces on anything, and nothing the Ping360 (physics rays) can see.
 #
 # Each fish swims at its own cruising speed, its turns and its changes of speed limited (a fish turns hard and darts
 # off only when alarmed), banks into its turns, and its tail beats faster the faster it goes. Each species keeps to its
@@ -75,43 +75,40 @@ const PREWARM_STEPS_PER_FRAME = 25
 # steps a second, by quality
 const RATES = [10.0, 10.0, 12.0]
 
-# length (m), its spread; body height and width over the length, tail fork, dorsal fin; cruise and burst speed (m/s);
+# length (m, as the models are made), its spread; cruise and burst speed (m/s);
 # turn rate cruising and alarmed (rad/s); acceleration cruising and darting (m/s^2); band of height over the bottom
 # (m); home range (m); m within which the vehicle frightens them (moving slowly), and startles them; the boids'
 # weights and distances (w_centre: the pull of the whole school's middle on a calm fish further from it than the
-# school's packed radius, which keeps a school whole where its fish see only their nearest neighbours); colours and markings (scripts/fx/fish.gdshader)
+# school's packed radius, which keeps a school whole where its fish see only their nearest neighbours); the belly's
+# silver and how much each fish's colour varies (scripts/fx/fish.gdshader; the colours and markings are the models')
 const SPECIES = {
 	"chromis": {
-		"length": 0.075, "spread": 0.15, "height": 0.42, "width": 0.16, "fork": 0.8, "fin": 0.22,
+		"length": 0.08, "spread": 0.15,
 		"cruise": 0.16, "burst": 0.9, "turn": 2.6, "turn_alarm": 9.0, "accel": 0.6, "dart": 7.0,
 		"band": Vector2(0.35, 1.6), "home": 2.5, "fear": 0.8, "startle": 0.4,
 		"separation": 0.1, "w_sep": 1.6, "w_align": 0.5, "w_cohesion": 0.9, "w_home": 0.6, "w_centre": 0.25,
-		"back": Color(0.2, 0.75, 0.62), "belly": Color(0.6, 0.92, 0.85), "fins": Color(0.35, 0.8, 0.75),
-		"tail": Color(0.3, 0.75, 0.72), "stripe": 0.0, "bars": 0.0, "silver": 0.25, "variation": 0.12,
+		"silver": 0.25, "variation": 0.12,
 	},
 	"anthias": {
-		"length": 0.09, "spread": 0.2, "height": 0.38, "width": 0.15, "fork": 1.0, "fin": 0.28,
+		"length": 0.1, "spread": 0.2,
 		"cruise": 0.2, "burst": 1.0, "turn": 2.4, "turn_alarm": 8.0, "accel": 0.6, "dart": 6.0,
 		"band": Vector2(0.5, 2.4), "home": 4.0, "fear": 1.2, "startle": 0.5,
 		"separation": 0.16, "w_sep": 1.4, "w_align": 0.35, "w_cohesion": 0.55, "w_home": 0.5, "w_centre": 0.2,
-		"back": Color(0.95, 0.42, 0.36), "belly": Color(1.0, 0.72, 0.55), "fins": Color(1.0, 0.55, 0.4),
-		"tail": Color(0.98, 0.45, 0.45), "stripe": 0.0, "bars": 0.0, "silver": 0.25, "variation": 0.18,
+		"silver": 0.25, "variation": 0.18,
 	},
 	"fusilier": {
-		"length": 0.2, "spread": 0.12, "height": 0.3, "width": 0.13, "fork": 1.0, "fin": 0.16,
+		"length": 0.2, "spread": 0.12,
 		"cruise": 0.42, "burst": 1.5, "turn": 1.6, "turn_alarm": 6.0, "accel": 0.8, "dart": 6.0,
 		"band": Vector2(1.6, 4.5), "home": 5.0, "fear": 2.0, "startle": 0.8,
 		"separation": 0.3, "w_sep": 1.5, "w_align": 1.2, "w_cohesion": 1.0, "w_home": 0.5, "w_centre": 0.6,
-		"back": Color(0.22, 0.38, 0.72), "belly": Color(0.85, 0.88, 0.92), "fins": Color(0.75, 0.78, 0.82),
-		"tail": Color(1.0, 0.85, 0.2), "stripe": 0.9, "bars": 0.0, "silver": 0.6, "variation": 0.1,
+		"silver": 0.6, "variation": 0.1,
 	},
 	"sergeant": {
-		"length": 0.13, "spread": 0.15, "height": 0.5, "width": 0.17, "fork": 0.5, "fin": 0.25,
+		"length": 0.15, "spread": 0.15,
 		"cruise": 0.24, "burst": 1.1, "turn": 2.2, "turn_alarm": 7.5, "accel": 0.6, "dart": 6.0,
 		"band": Vector2(0.6, 2.6), "home": 5.0, "fear": 1.4, "startle": 0.6,
 		"separation": 0.22, "w_sep": 1.4, "w_align": 0.4, "w_cohesion": 0.5, "w_home": 0.5, "w_centre": 0.3,
-		"back": Color(0.62, 0.68, 0.45), "belly": Color(0.9, 0.92, 0.85), "fins": Color(0.7, 0.75, 0.7),
-		"tail": Color(0.65, 0.7, 0.62), "stripe": 0.0, "bars": 0.85, "silver": 0.4, "variation": 0.12,
+		"silver": 0.4, "variation": 0.12,
 	},
 }
 # species and fish per school, by quality; reef species go to the coral heads, the fusiliers over the work area
@@ -528,7 +525,7 @@ func _make_school(kind: String, count: int, home: Vector3, index: int):
 	s.buffer.resize(count * 12)
 	s.data.resize(count * 4)
 	var band: Vector2 = sp.band
-	var mesh = FishMesh.make(sp.height, sp.width, sp.fork, sp.fin)
+	var mesh = FishMesh.make(kind)
 	var radius = 0.0
 	for v in mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]:
 		radius = max(radius, v.length())
@@ -558,10 +555,6 @@ func _make_school(kind: String, count: int, home: Vector3, index: int):
 	# on ANGLE's Vulkan backend (headless Chrome, Linux) drew the fish as huge black shards, in most runs, with the latter
 	s.data_tex = ImageTexture.create_from_image(Image.create(count, 1, false, Image.FORMAT_RGBAF))
 	s.material.set_shader_parameter("fish_data", s.data_tex)
-	for key in ["back", "belly", "fins", "tail"]:
-		s.material.set_shader_parameter({"back": "back_color", "belly": "belly_color", "fins": "fin_color", "tail": "tail_color"}[key], sp[key])
-	s.material.set_shader_parameter("stripe", sp.stripe)
-	s.material.set_shader_parameter("bars", sp.bars)
 	s.material.set_shader_parameter("silver", sp.silver)
 	s.material.set_shader_parameter("variation", sp.variation)
 	s.node = MultiMeshInstance3D.new()
