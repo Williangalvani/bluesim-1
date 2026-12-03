@@ -29,7 +29,8 @@ extends Node
 ## 0 skips it), bubbles=N (frames in the dome bubbles' sequence with the ROV still, default 15; 0 skips both),
 ## fishshots=N (frames in the fish's flee sequence, default 10; 0 skips the fish poses). fish=N is the schools' own.
 ## only=fish_video: the fish in real time for a screencast (run it without --fixed-fps, hold=0), no shots, a
-## `VISUALS mark NAME` line as each part starts.
+## `VISUALS mark NAME` line as each part starts and the schools' per-frame `FISHLOG` lines (scripts/fx/fish_schools.gd),
+## timed from it; videoshots=S[,S...] (natively) saves each part's frame S seconds after its mark (out/NAME_at_S.png).
 var rov: RigidBody3D
 var cam: Camera3D
 var ext: Camera3D
@@ -37,6 +38,8 @@ var level: Node
 var out := "user://visuals"
 var hold_s := 0.0
 var only: PackedStringArray = []
+# only=fish_video, natively: seconds after each part's mark at which to save its frame (out/NAME_at_S.png)
+var video_shots: Array = []
 var free_world_env := false
 var measure_fps := true
 var fps_s := 3.0
@@ -115,6 +118,7 @@ func _enter_tree():
 		if a.begins_with("shafts="): shaft_frames = int(a.substr(7))
 		if a.begins_with("bubbles="): bubble_frames = int(a.substr(8))
 		if a.begins_with("fishshots="): fish_frames = int(a.substr(10))
+		if a.begins_with("videoshots="): video_shots = Array(a.substr(11).split(",")).map(func(v): return float(v))
 	if not web:
 		DirAccess.make_dir_recursive_absolute(out)
 
@@ -474,8 +478,8 @@ func _fish():
 
 # the fish in real time (only=fish_video), each part from the same start (seed FISH_SEED) with its school moved whole to
 # where it looks: the ROV camera gliding past the damselfish over the coral heads at 0.2 m/s; the vehicle driving at
-# 0.8 m/s along +x into the fusiliers and 3 m past them, from its camera, then again from a free camera standing
-# beside their school and above it as they split round it and close up behind; a few damselfish close up (the free
+# 0.8 m/s along +x into the fusiliers and 3 m past them, from its camera, then again from a free camera standing 5.5 m
+# off beside their school and 2.3 m above it as they split round it and close up behind; a few damselfish close up (the free
 # camera's view narrowed to 22 degrees from 1.3 m off, the vehicle hovering behind it)
 func _fish_video():
 	if not "fish_video" in only:
@@ -485,13 +489,17 @@ func _fish_video():
 		return
 	while not fish.ready_to_swim:
 		await get_tree().process_frame
+	# a FISHLOG line a frame for each school (fish_schools.gd), timed from each part's mark
+	fish.trace = true
 	var reef: Vector3 = FISH_POSES[0][2]
 	await _video_part(fish, "video_reef", "chromis", reef, Vector3(1.9, -0.3, -4.2), Vector3(3.1, -0.4, -5.0), reef, 7.0)
 	var end = FISH_FLEE_FROM + Vector3.RIGHT * 8.8
 	var ahead = FISH_FLEE_FROM + Vector3.RIGHT * 50.0
 	await _video_part(fish, "video_drive_rov", "fusilier", FISH_FLEE_SCHOOL, FISH_FLEE_FROM, end, ahead, 11.0)
+	# 5.5 m back and 2.3 m over the school, looking down onto the sand: the fish that flee toward the camera stay in the
+	# picture rather than swimming out under it, and their backs show against the sand
 	await _video_part(fish, "video_drive_free", "fusilier", FISH_FLEE_SCHOOL, FISH_FLEE_FROM, end, ahead, 11.0,
-			FISH_FLEE_SCHOOL + Vector3(-0.5, 1.1, 3.8), 52.0)
+			FISH_FLEE_SCHOOL + Vector3(0.0, 2.3, 5.5), 52.0, FISH_FLEE_SCHOOL + Vector3(0.0, -0.1, 0.5))
 	var close_from: Vector3 = FISH_POSES[1][1]
 	var close_at: Vector3 = FISH_POSES[1][2]
 	var behind = close_from - (close_at - close_from).normalized() * 1.2
@@ -499,23 +507,32 @@ func _fish_video():
 
 
 # a part of the fish video: the schools started again, `kind`'s moved to `at`, the ROV camera going from `from` to `to`
-# in `seconds` (real time) looking at `look`; the free camera's view instead from `free_from` (at the school), if given
+# in `seconds` (real time) looking at `look`; the free camera's view instead from `free_from` (at `free_look`, or the
+# school), if given
 func _video_part(fish: Node, name: String, kind: String, at: Vector3, from: Vector3, to: Vector3, look: Vector3,
-		seconds: float, free_from := Vector3.INF, free_fov := 70.0):
+		seconds: float, free_from := Vector3.INF, free_fov := 70.0, free_look := Vector3.INF):
 	fish.reset(FISH_SEED)
 	fish.gather(kind, at)
 	_place(name, from, 0, 0)
 	_aim(from, look)
 	if free_from.is_finite():
 		ext.fov = free_fov
-		_free_at(free_from, at)
+		_free_at(free_from, free_look if free_look.is_finite() else at)
 	await _wait(30)
 	print("VISUALS mark ", name)
+	fish.mark(name)
 	var t = 0.0
+	var shots = video_shots.duplicate()
 	while t < seconds:
 		await get_tree().process_frame
 		t += get_process_delta_time()
 		_aim(from.lerp(to, min(t / seconds, 1.0)), look)
+		if shots.size() and t >= shots[0] and not web:
+			await RenderingServer.frame_post_draw
+			var p = out.path_join("%s_at_%.1f.png" % [name, shots[0]])
+			get_viewport().get_texture().get_image().save_png(p)
+			print("VISUALS videoshot %s t=%.3f file=%s" % [name, t, p])
+			shots.pop_front()
 	ext.fov = 70
 
 

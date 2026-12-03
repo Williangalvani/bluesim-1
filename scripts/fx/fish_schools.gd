@@ -16,8 +16,10 @@ extends Node3D
 # away. The water the thrusters throw (BlueROV2Heavy's thrust_out) sweeps the fish in it along and scatters them.
 #
 # Nothing is ever drawn inside the vehicle, the rock, the corals or the seabed, above the surface, or in the tether:
-# besides the steering, every step ends by moving each fish out of them, and a fish that cannot be put clear (squeezed
-# in a gap) is not drawn until it is.
+# besides the steering, every step ends by moving each fish out of them; a fish that cannot be pushed straight out
+# (squeezed in a gap) darts to the nearest clear water round where it was, and only if there is none within a dart does
+# it fade where it was last drawn (dithered, over FADE_OUT), to fade in again (FADE_IN) where it is clear. No fish
+# ever pops out or in.
 #   - The terrain: a height map of the highest solid in every 0.25 m column, made once at the start from the level's
 #     static collision shapes' own triangles (each one's highest point over each cell it covers, so it is never under
 #     the real surface) and the boxes round the corals (visual only, no collision), then the highest within two cells
@@ -32,7 +34,7 @@ extends Node3D
 #   - The surface: 0.25 m under it, plus the fish's half length.
 # Between steps the shader carries each fish on along its heading for the time since (never more than h, which every
 # clearance above allows for), so the schools step only `rate` times a second, a school each frame or so, and the
-# schools beyond what one can see sleep, drawn not at all.
+# schools beyond what one can see (past the camera's far plane) sleep, stepping only now and then.
 #
 # Neighbours: each fish keeps its K nearest (topological neighbours, as real fish and birds go by), updated by trying a
 # random school-mate and a neighbour's neighbour every step: no search over the whole school, and a split school's
@@ -65,6 +67,11 @@ const MAX_ALLOWED_SPEED = 2.5
 const DRIFT = 0.5
 # the tail's swing (scripts/fx/fish.gdshader's swing), over the length
 const SWING = 0.09
+# s, a fish that has no clear place within a dart fades out where it was last drawn, and in again where it is clear
+const FADE_OUT = 0.2
+const FADE_IN = 0.4
+# m round a school's fish its MultiMesh is never culled within, beyond what they can swim to before the next step
+const CULL_PAD = 1.0
 # neighbours each fish keeps
 const K = 6
 # the level's faces made into the height map each frame at the start, and the steps (of 0.1 s) the schools take
@@ -136,8 +143,13 @@ class School:
 	var own := PackedFloat32Array()
 	var nbr := PackedInt32Array()
 	var hidden := PackedByteArray()
-	# the MultiMesh's transforms (12 floats an instance), and what the shader reads from `data_tex` for each: x the speed in
-	# body lengths a second, y the tail beat's phase, z the fish's own variation, w the turn rate
+	# how much of each fish is drawn (1 all, 0 none: fading), and whether its instance is held where it was last drawn
+	# (not where it is) while it fades out
+	var fade := PackedFloat32Array()
+	var held := PackedByteArray()
+	# the MultiMesh's transforms (12 floats an instance), and what the shader reads from `data_tex` for each, in two rows:
+	# the first x the speed in body lengths a second, y the tail beat's phase, z the fish's own variation, w the turn
+	# rate; the second x the fade
 	var buffer := PackedFloat32Array()
 	var data := PackedFloat32Array()
 	var data_tex: ImageTexture
@@ -161,6 +173,9 @@ class School:
 	# the school's fish and how far they may go, for what was not near it at the last step
 	var guard := AABB()
 	var steps := 0
+	# the per-frame log's: each fish where it was drawn last frame, and how much
+	var trace_at := PackedVector3Array()
+	var trace_fade := PackedFloat32Array()
 
 
 var vehicle: Node3D
@@ -208,14 +223,23 @@ var _shape_boxes := {}
 var tether_radius := 0.004
 var tether_box := AABB()
 
-# counts, for the test and the log
+# counts, for the test and the log: fish-steps not drawn at all, fading (in or out), darted clear, and cut (no clear
+# place anywhere, nor where it was drawn: gone at once, the one case a fish is not faded)
 var hidden_steps := 0
+var faded_steps := 0
+var dart_steps := 0
+var cut_steps := 0
 var forced_steps := 0
 var total_steps := 0
 # µs spent swimming, over how many frames (the harness's frame time lines)
 var cpu_usec := 0
 var cpu_frames := 0
 var _lcg := 376
+# the per-frame log (user argument `fishlog`, or the page's ?fishlog=1; the visuals harness's fish video turns it on):
+# a `FISHLOG` line a frame for each school, its time since the harness's last mark(), for lining it up with a recording
+var trace := false
+var trace_mark := "start"
+var trace_t0 := 0
 
 
 static func requested_count() -> int:
@@ -235,6 +259,8 @@ func _ready():
 	rate = RATES[quality]
 	h_max = 1.6 / rate
 	wanted = requested_count()
+	trace = "fishlog" in OS.get_cmdline_user_args() or OS.has_feature("web") and str(JavaScriptBridge.eval(
+			"new URLSearchParams(location.search).get('fishlog') ?? ''")) == "1"
 	rng.seed = seed_value
 	_setup.call_deferred()
 
@@ -522,8 +548,11 @@ func _make_school(kind: String, count: int, home: Vector3, index: int):
 		arr.resize(count)
 	s.nbr.resize(count * K)
 	s.hidden.resize(count)
+	s.fade.resize(count)
+	s.fade.fill(1.0)
+	s.held.resize(count)
 	s.buffer.resize(count * 12)
-	s.data.resize(count * 4)
+	s.data.resize(count * 8)
 	var band: Vector2 = sp.band
 	var mesh = FishMesh.make(kind)
 	var radius = 0.0
@@ -553,7 +582,7 @@ func _make_school(kind: String, count: int, home: Vector3, index: int):
 	s.material.shader = FISH_SHADER
 	# the per-fish data is a texture the vertex shader fetches by instance, not the MultiMesh's custom data: the web build
 	# on ANGLE's Vulkan backend (headless Chrome, Linux) drew the fish as huge black shards, in most runs, with the latter
-	s.data_tex = ImageTexture.create_from_image(Image.create(count, 1, false, Image.FORMAT_RGBAF))
+	s.data_tex = ImageTexture.create_from_image(Image.create(count, 2, false, Image.FORMAT_RGBAF))
 	s.material.set_shader_parameter("fish_data", s.data_tex)
 	s.material.set_shader_parameter("silver", sp.silver)
 	s.material.set_shader_parameter("variation", sp.variation)
@@ -565,6 +594,8 @@ func _make_school(kind: String, count: int, home: Vector3, index: int):
 	# drawn by BlueSim's cameras, not the sun's depth maps
 	s.node.layers = UnderwaterLook.FX_LAYER
 	s.node.top_level = true
+	# culled by its own box (world: the node stays at the origin), kept round the fish at every step, padded
+	s.node.extra_cull_margin = CULL_PAD
 	s.node.visible = false
 	add_child(s.node)
 	# the schools step in turn, not all in the same frame
@@ -610,6 +641,11 @@ func gather(kind: String, at: Vector3):
 			mid += s.pos[i] / s.n
 		for i in s.n:
 			s.pos[i] += at - mid
+			s.buffer[i * 12 + 3] += at.x - mid.x
+			s.buffer[i * 12 + 7] += at.y - mid.y
+			s.buffer[i * 12 + 11] += at.z - mid.z
+		s.held.fill(0)
+		s.fade.fill(1.0)
 		s.bounds = AABB(at, Vector3.ZERO)
 		_step(s, 0.02)
 		return
@@ -636,7 +672,7 @@ func _swim(delta):
 		s.elapsed += delta
 		var asleep = eye != null and eye.global_position.distance_to(s.bounds.get_center()) > far + s.bounds.size.length() * 0.5 + 2.0
 		if asleep:
-			s.node.visible = false
+			# past the camera's far plane: it draws nothing of the school there, so nothing is hidden by hand
 			s.asleep = true
 			if s.elapsed >= 0.5:
 				_step(s, s.elapsed)
@@ -650,6 +686,79 @@ func _swim(delta):
 		s.asleep = false
 		s.node.visible = true
 		s.material.set_shader_parameter("elapsed", min(s.elapsed, h_max))
+	if trace:
+		for s in schools:
+			_trace(s, eye)
+
+
+# the log's clock starts again at a mark (the harness's `VISUALS mark NAME`)
+func mark(name: String):
+	trace_mark = name
+	trace_t0 = Time.get_ticks_usec()
+
+
+# a school as the camera sees it this frame: its fish drawn (and of those, fading), not drawn at all, with a zero basis
+# in the buffer, inside the view's frustum and behind the camera; whether its culling box is in the view; and, of the
+# fish well inside the picture (not within 10% of its edges), those that popped (their fade changed by more than a third
+# since the last frame) or jumped (drawn more than 0.25 m from where they were); its heights, box and the eye
+func _trace(s: School, eye: Camera3D):
+	var hid = 0
+	var faded = 0
+	var zero = 0
+	var frustum = 0
+	var behind = 0
+	var pops = 0
+	var jumps = 0
+	var lo = Vector3.INF
+	var hi = -Vector3.INF
+	var b = s.buffer
+	var first = s.trace_at.size() != s.n
+	if first:
+		s.trace_at.resize(s.n)
+		s.trace_fade.resize(s.n)
+	var vp = eye.get_viewport().get_visible_rect().size if eye else Vector2.ONE
+	for i in s.n:
+		var p = s.pos[i]
+		lo = lo.min(p)
+		hi = hi.max(p)
+		var fd = s.fade[i] if s.node.visible else 0.0
+		if fd <= 0.0:
+			hid += 1
+		elif fd < 1.0:
+			faded += 1
+		var o = i * 12
+		if b[o] == 0.0 and b[o + 4] == 0.0 and b[o + 8] == 0.0:
+			zero += 1
+		var xf = drawn_transform(s, i)
+		var c: Vector3 = xf.origin if xf != null else Vector3(b[o + 3], b[o + 7], b[o + 11])
+		if eye:
+			if eye.is_position_behind(c):
+				behind += 1
+			elif eye.is_position_in_frustum(c):
+				frustum += 1
+				var sp = eye.unproject_position(c) / vp
+				if not first and sp.x > 0.1 and sp.x < 0.9 and sp.y > 0.1 and sp.y < 0.9:
+					if absf(fd - s.trace_fade[i]) > 0.34:
+						pops += 1
+					if fd > 0.0 and s.trace_fade[i] > 0.0 and c.distance_to(s.trace_at[i]) > 0.25:
+						jumps += 1
+		s.trace_at[i] = c
+		s.trace_fade[i] = fd
+	var box_in = -1
+	if eye:
+		box_in = 1
+		var box: AABB = s.node.multimesh.custom_aabb
+		for pl in eye.get_frustum():
+			# the box's corner furthest inside the plane (outside is along its normal)
+			var c = Vector3(box.position.x if pl.normal.x > 0.0 else box.end.x, box.position.y if pl.normal.y > 0.0 else box.end.y,
+					box.position.z if pl.normal.z > 0.0 else box.end.z)
+			if pl.is_point_over(c):
+				box_in = 0
+	print("FISHLOG mark=%s rel=%.3f frame=%d school=%s n=%d drawn=%d hidden=%d faded=%d asleep=%d visible=%d frustum=%d behind=%d zero_basis=%d box_in_view=%d pops=%d jumps=%d y=%.2f..%.2f mid=%s aabb=%s eye=%s fov=%.1f" % [
+			trace_mark, (Time.get_ticks_usec() - trace_t0) / 1e6, Engine.get_frames_drawn(), s.name, s.n, s.n - hid, hid, faded,
+			int(s.asleep), int(s.node.visible), frustum, behind, zero, box_in, pops, jumps, lo.y, hi.y,
+			str(((lo + hi) * 0.5).snapped(Vector3.ONE * 0.01)), str((hi - lo).snapped(Vector3.ONE * 0.01)),
+			str(eye.global_position.snapped(Vector3.ONE * 0.01)) if eye else "none", eye.fov if eye else 0.0])
 
 
 func _start_up():
@@ -891,8 +1000,17 @@ func _step(s: School, dt_in: float):
 	var lo = Vector3.INF
 	var hi = -Vector3.INF
 	var probe_random = s.steps % 2 == 0
+	var fades := s.fade
+	var helds := s.held
+	var row1 = n * 4
+	var fade_out = dt / FADE_OUT
+	var fade_in = dt / FADE_IN
+	# m, the furthest a fish is drawn moving in a step (darting, swept by the thrusters' wash): put further than that, it
+	# fades out where it was drawn and in where it is
+	var dart_reach = (burst * 2.0 + 1.5) * dt + 0.02
 	for i in n:
 		var p = pos[i]
+		var p0 = p
 		var f = head[i]
 		var spd = speed[i]
 		var L = size[i]
@@ -964,6 +1082,12 @@ func _step(s: School, dt_in: float):
 			var rise = (ga + band.x - ahead.y)
 			steer.y += rise * 2.0
 			steer -= Vector3(gx, 0, gz) * 1.5 * min(rise, 1.0)
+		# and the floor it is kept over (the height map's highest round, which stands out round a coral head's sides)
+		var fa = hts_dil[clampi(int((ahead.z - oz) * inv_cell), 0, gd1) * gw + clampi(int((ahead.x - ox) * inv_cell), 0, gw1)] + r_f + MARGIN + 0.1
+		if ahead.y < fa:
+			var rise_d = fa - ahead.y
+			steer.y += rise_d * 2.0
+			steer -= Vector3(f.x, 0.0, f.z) * min(rise_d, 1.0)
 		# the vehicle
 		var wash = Vector3.ZERO
 		if rov_near:
@@ -1025,15 +1149,65 @@ func _step(s: School, dt_in: float):
 		# put it clear of everything: the bottom and the surface here, the rest only if near
 		var swim = spd * h_max
 		var bottom = hts_dil[clampi(int((p.z - oz) * inv_cell), 0, gd1) * gw + clampi(int((p.x - ox) * inv_cell), 0, gw1)] + r_f + MARGIN + swim
+		# a wall in that floor (a coral head's or a rock's side): lifted onto it, the fish would jump up further than it
+		# swims in the step; it stays this side of it instead, and turns up and away from it
+		var bottom0 = hts_dil[clampi(int((p0.z - oz) * inv_cell), 0, gd1) * gw + clampi(int((p0.x - ox) * inv_cell), 0, gw1)] + r_f + MARGIN + swim
+		if bottom > bottom0 and bottom - p.y > spd * dt + 0.02:
+			var into = Vector3(p.x - p0.x, 0.0, p.z - p0.z)
+			p.x = p0.x
+			p.z = p0.z
+			bottom = bottom0
+			var up_away = (Vector3.UP * 0.8 - into.normalized() * 0.6).normalized() if into.length() > 1e-4 else Vector3.UP
+			var cos_u = f.dot(up_away)
+			if cos_u < 0.999:
+				var nu = f.slerp(up_away, minf(turn_alarm * dt / acos(clamp(cos_u, -1.0, 1.0)), 1.0))
+				if nu.is_finite() and nu.length_squared() > 0.25:
+					f = nu.normalized()
 		var clear = true
 		if anything_near or p.y < bottom or p.y > top_base - r_f - swim or p.x < lo_x or p.x > hi_x or p.z < lo_z or p.z > hi_z:
 			var ok = _clear(s, i, p, f, spd, r_f, rov_he, rov_c, rov_inv, rov_motion, rov_near, segs, tether_motion, boxes, surface)
 			p = ok[0]
 			f = ok[1]
 			clear = ok[2]
-		hidden[i] = 0 if clear else 1
-		if not clear:
+			if not clear:
+				# squeezed: the nearest clear water round where it was, or where it was pushed to
+				var q = _escape(p0, p, r_f, swim, rov_he, rov_c, rov_inv, rov_motion, rov_near, segs, tether_motion, boxes, surface)
+				if q != null:
+					var away: Vector3 = q - p0
+					p = q
+					clear = true
+					# and turns that way, as fast as an alarmed fish turns
+					var cos_w = f.dot(away.normalized()) if away.length() > 1e-3 else 1.0
+					if cos_w < 0.999:
+						var nw = f.slerp(away.normalized(), minf(turn_alarm * dt / acos(clamp(cos_w, -1.0, 1.0)), 1.0))
+						if nw.is_finite() and nw.length_squared() > 0.25:
+							f = nw.normalized()
+					if away.length() > spd * dt + 0.01:
+						dart_steps += 1
+		var o = i * 12
+		# where it was drawn: a fish with no clear place, or put further than a dart from it, fades out there (not carried
+		# on) while that is still clear of everything as it is now; if it is not (the vehicle or the tether came into it),
+		# it is drawn where it was pushed to, or if nowhere is clear, not at all
+		var shown = clear
+		var last = Vector3(buf[o + 3], buf[o + 7], buf[o + 11])
+		if fades[i] > 0.0 and (not clear or p.distance_to(last) > dart_reach):
+			if _is_clear(last, r_f, 0.0, rov_he, rov_c, rov_inv, rov_motion, rov_near, segs, tether_motion, boxes, surface):
+				shown = false
+			elif not clear:
+				fades[i] = 0.0
+				cut_steps += 1
+		if shown:
+			helds[i] = 0
+			fades[i] = minf(fades[i] + fade_in, 1.0)
+		else:
+			helds[i] = 1
+			fades[i] = maxf(fades[i] - fade_out, 0.0)
+		if fades[i] < 1.0:
+			faded_steps += 1
+		hidden[i] = 1 if fades[i] <= 0.0 else 0
+		if fades[i] <= 0.0:
 			hidden_steps += 1
+		dat[row1 + i * 4] = fades[i]
 		pos[i] = p
 		head[i] = f
 		speed[i] = spd
@@ -1047,12 +1221,12 @@ func _step(s: School, dt_in: float):
 		phase[i] = ph
 		lo = lo.min(p)
 		hi = hi.max(p)
-		# the instance: its -z along the heading, banked, scaled to its length , and its custom data
-		var o = i * 12
-		if not clear:
-			for k in 12:
-				buf[o + k] = 0.0
-			buf[o + 3] = p.x; buf[o + 7] = p.y; buf[o + 11] = p.z
+		# the instance: its -z along the heading, banked, scaled to its length, and its data; a fish fading out keeps the
+		# pose it was last drawn in, no longer carried on by the shader
+		if not shown:
+			dat[i * 4] = 0.0
+			dat[i * 4 + 1] = ph
+			dat[i * 4 + 3] = 0.0
 			continue
 		var right = Vector3(-f.z, 0.0, f.x)
 		var rl = right.length()
@@ -1079,13 +1253,22 @@ func _step(s: School, dt_in: float):
 	s.turn = turns
 	s.nbr = nbr
 	s.hidden = hidden
+	s.fade = fades
+	s.held = helds
 	s.buffer = buf
 	s.data = dat
 	s.bounds = AABB(lo, hi - lo)
 	var grow = s.r_max + burst * h_max + 0.1
-	s.node.multimesh.custom_aabb = s.bounds.grow(grow)
+	# the box it is culled by: round where the fish are and where a fish fading out is held, padded well beyond
+	var drawn_box = s.bounds
+	for i in n:
+		if helds[i]:
+			drawn_box = drawn_box.expand(Vector3(buf[i * 12 + 3], buf[i * 12 + 7], buf[i * 12 + 11]))
+	var cull = drawn_box.grow(grow + CULL_PAD)
+	s.node.multimesh.custom_aabb = cull
+	s.node.custom_aabb = cull
 	s.node.multimesh.buffer = s.buffer
-	s.data_tex.update(Image.create_from_data(n, 1, false, Image.FORMAT_RGBAF, s.data.to_byte_array()))
+	s.data_tex.update(Image.create_from_data(n, 2, false, Image.FORMAT_RGBAF, s.data.to_byte_array()))
 	# how far the vehicle may go before the next step without touching a fish: as far as the clearance allowed for
 	# where it was near, and as far as it was from the school (round its box) where it was not
 	s.rov_at = rov_xf
@@ -1184,6 +1367,34 @@ func _clear(s: School, i: int, p: Vector3, f: Vector3, spd: float, r_f: float, r
 	return [p, f, false]
 
 
+# the nearest clear place round p0 (where the fish was) or p (where it was pushed to), out to a little more than a
+# dart: up, away from the vehicle, sideways, down; null if there is none
+func _escape(p0: Vector3, p: Vector3, r_f: float, reach: float, rov_he: Vector3, rov_c: Vector3, rov_inv: Transform3D,
+		rov_motion: float, rov_near: bool, segs: Array, tether_motion: float, boxes: Array, surface: float) -> Variant:
+	var dirs: Array = []
+	if rov_near:
+		var away = p0 - rov_xf * rov_c
+		if away.length() > 1e-3:
+			dirs.append(away.normalized())
+			dirs.append(Vector3(away.x, 0.0, away.z).normalized() if Vector2(away.x, away.z).length() > 1e-3 else Vector3.UP)
+	dirs.append_array([Vector3.UP, Vector3.RIGHT, Vector3.LEFT, Vector3.FORWARD, Vector3.BACK,
+			Vector3(1, 1, 0).normalized(), Vector3(-1, 1, 0).normalized(), Vector3(0, 1, 1).normalized(),
+			Vector3(0, 1, -1).normalized(), Vector3.DOWN])
+	var lo_x = grid_origin.x + DILATE * CELL + 0.5
+	var lo_z = grid_origin.y + DILATE * CELL + 0.5
+	var hi_x = grid_origin.x + grid_w * CELL - DILATE * CELL - 0.5
+	var hi_z = grid_origin.y + grid_d * CELL - DILATE * CELL - 0.5
+	for d in [0.0, 0.04, 0.08, 0.14, 0.22, 0.32, 0.45, 0.6]:
+		for base in [p0, p]:
+			for dir in (dirs if d > 0.0 else [Vector3.ZERO]):
+				var q: Vector3 = base + dir * d
+				q.x = clamp(q.x, lo_x, hi_x)
+				q.z = clamp(q.z, lo_z, hi_z)
+				if _is_clear(q, r_f, reach, rov_he, rov_c, rov_inv, rov_motion, rov_near, segs, tether_motion, boxes, surface):
+					return q
+	return null
+
+
 func _is_clear(p: Vector3, r_f: float, reach: float, rov_he: Vector3, rov_c: Vector3, rov_inv: Transform3D,
 		rov_motion: float, rov_near: bool, segs: Array, tether_motion: float, boxes: Array, surface: float) -> bool:
 	if p.y < floor_at(p) + r_f + MARGIN + reach - 1e-4 or p.y > surface - SURFACE_CLEAR - r_f - reach + 1e-4:
@@ -1206,10 +1417,10 @@ func _is_clear(p: Vector3, r_f: float, reach: float, rov_he: Vector3, rov_c: Vec
 
 
 # where the shader draws a school's fish i now (without the tail's swing, which stays within `half` of its length of its middle): its
-# instance carried on along its heading and turned, for the time since the step, as scripts/fx/fish.gdshader does.
-# Null if it is not drawn.
+# instance carried on along its heading and turned, for the time since the step, as scripts/fx/fish.gdshader does
+# (a fish fading out is not carried on). Null if it is not drawn at all.
 func drawn_transform(s: School, i: int) -> Variant:
-	if s.hidden[i] or not s.node.visible:
+	if s.fade[i] <= 0.0 or not s.node.visible:
 		return null
 	var o = i * 12
 	var b = s.buffer

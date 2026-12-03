@@ -10,12 +10,14 @@ extends Node
 ##     seabed (the crossings of a ray up from it: the trimeshes are surfaces, a point query finds nothing inside them);
 ##     the seabed is the level's big floor body, terrain everything else solid (rocks, wreck, props, the boat)
 ##   - the corals' meshes' boxes (visual only, no collision; in a physics space of their own here)
-##   - the vehicle's collision shapes (body and claws) and each of its meshes' boxes
+##   - the vehicle's collision shapes (body and claws: in a physics space of their own, put where the vehicle is drawn
+##     each frame, as the level's space has a kinematic body where it was at the last physics step) and each of its
+##     meshes' boxes
 ##   - the water's surface (5 cm under it, for the wave troughs)
 ##   - the tether's tube as rope/spool_tether.gd draws it (its chords and its curve where it bends)
 ## Prints `FISH penetrations rov=N terrain=N seabed=N surface=N tether=N max_depth_m=D fish=N seconds=S` (also
 ## coral=N and nonfinite=N, fish drawn with a non-finite pose; N counts fish-frames), the fish's closest approach to each, how many fish-steps were not drawn because
-## no clear place was found, the schools' coherence (mean distance to the nearest school-mate, in body lengths, and
+## no clear place was found (faded out), were fading out or in, darted to clear water, or were cut (gone at once), the schools' coherence (mean distance to the nearest school-mate, in body lengths, and
 ## their spread) over time and how long each took to re-form after each pass, and the smallest distance between two
 ## fish. FAILs on any penetration.
 ##   godot4.7 --headless --path . --fixed-fps 60 res://tests/fish/fish_penetration_test.tscn -- [seconds=S] [quality=Q]
@@ -37,6 +39,10 @@ var coral_shapes: Array[RID] = []
 var coral_names := {}
 var seabed: CollisionObject3D
 var rov_bodies := {}
+# the vehicle's shapes in a space of their own: [its body or claw, shape owner, the shape's static body there]
+var rov_space: RID
+var rov_state: PhysicsDirectSpaceState3D
+var rov_shapes: Array = []
 var rov_boxes: Array = []  # [mesh, its box in its own frame]
 var sphere := SphereShape3D.new()
 var down := PhysicsRayQueryParameters3D.new()
@@ -111,6 +117,21 @@ func _ready():
 	space = rov.get_world_3d().direct_space_state
 	_find_solids(base)
 	_make_coral_space(base)
+	# the vehicle's own space sees it where it is: a ball at its middle is inside its shapes, one 3 m over it is not
+	_place_rov_shapes()
+	var probe = PhysicsShapeQueryParameters3D.new()
+	var ball = SphereShape3D.new()
+	ball.radius = 0.05
+	probe.shape = ball
+	probe.transform = Transform3D(Basis(), rov.global_position)
+	var inside = rov_state.intersect_shape(probe, 1).size() if rov_state else 0
+	probe.transform = Transform3D(Basis(), rov.global_position + Vector3(0, 3, 0))
+	var above = rov_state.intersect_shape(probe, 1).size() if rov_state else 1
+	print("FISH rov shapes=%d hit at its middle=%d hit 3 m over it=%d" % [rov_shapes.size(), inside, above])
+	if inside != 1 or above != 0:
+		print("FISH FAIL the vehicle's shapes are not where it is")
+		get_tree().quit(1)
+		return
 	if dump:
 		_dump(dump)
 	if describe:
@@ -147,6 +168,7 @@ func _find_solids(base: Node):
 			continue
 		if rig.is_ancestor_of(body) or body == rig:
 			rov_bodies[body.get_rid()] = true
+			_copy_rov_shapes(body)
 			continue
 		var box = AABB()
 		for owner_id in body.get_shape_owners():
@@ -163,6 +185,30 @@ func _find_solids(base: Node):
 			continue
 		rov_boxes.append([m, m.get_aabb()])
 	print("FISH seabed=%s rov bodies=%d rov meshes=%d tether=%s" % [seabed.get_path(), rov_bodies.size(), rov_boxes.size(), tether != null])
+
+
+# a vehicle body's (or claw's) shapes as static bodies in the vehicle's own space, which _place_rov_shapes() puts where
+# the vehicle is now
+func _copy_rov_shapes(body: CollisionObject3D):
+	if not rov_space.is_valid():
+		rov_space = PhysicsServer3D.space_create()
+		PhysicsServer3D.space_set_active(rov_space, true)
+		rov_state = PhysicsServer3D.space_get_direct_state(rov_space)
+	for owner_id in body.get_shape_owners():
+		if body.is_shape_owner_disabled(owner_id):
+			continue
+		for k in body.shape_owner_get_shape_count(owner_id):
+			var copy = PhysicsServer3D.body_create()
+			PhysicsServer3D.body_set_mode(copy, PhysicsServer3D.BODY_MODE_STATIC)
+			PhysicsServer3D.body_set_space(copy, rov_space)
+			PhysicsServer3D.body_add_shape(copy, body.shape_owner_get_shape(owner_id, k).get_rid())
+			rov_shapes.append([body, owner_id, copy])
+
+
+func _place_rov_shapes():
+	for r in rov_shapes:
+		PhysicsServer3D.body_set_state(r[2], PhysicsServer3D.BODY_STATE_TRANSFORM,
+				r[0].global_transform * r[0].shape_owner_get_transform(r[1]))
 
 
 # the corals and the like (the level's MultiMeshes of things on the bottom, as the sim takes them), as boxes in a
@@ -312,6 +358,8 @@ func _check():
 	var tube = _tether_tube()
 	var tube_r = (tether.draw_diameter if tether.draw_diameter > 0 else tether.diameter) * 0.5 if tether else 0.0
 	var t = frames / 60.0
+	_place_rov_shapes()
+	query.exclude = rov_bodies.keys()
 	for si in fish.schools.size():
 		var s = fish.schools[si]
 		for i in s.n:
@@ -335,8 +383,11 @@ func _check():
 			query.collide_with_areas = false
 			for hit in space.intersect_shape(query, 16):
 				var what = _kind(hit.rid)
-				var depth = _depth(r)
+				var depth = _depth(space, r)
 				_note(what, -depth, "%s %d at %s in %s" % [s.name, i, c, hit.collider.name if hit.collider else hit.rid])
+			# the vehicle's shapes, where it is drawn
+			if rov_state and rov_state.intersect_shape(query, 1).size():
+				_note("rov", -_depth(rov_state, r), "%s %d at %s in the vehicle's shapes" % [s.name, i, c])
 			# how far over what is under it (for the closest approach)
 			down.from = c
 			down.to = c - Vector3(0, 20, 0)
@@ -394,10 +445,10 @@ func _kind(rid: RID) -> String:
 	return "terrain"
 
 
-# how deep the last shape query's sphere went into what it touched (the deepest contact)
-func _depth(r: float) -> float:
+# how deep the last shape query's sphere went into what it touched in `in_space` (the deepest contact)
+func _depth(in_space: PhysicsDirectSpaceState3D, r: float) -> float:
 	var deepest = 0.001
-	var pairs = space.collide_shape(query, 16)
+	var pairs = in_space.collide_shape(query, 16)
 	for k in range(0, pairs.size() - 1, 2):
 		deepest = max(deepest, pairs[k].distance_to(pairs[k + 1]))
 	return deepest
@@ -485,8 +536,8 @@ func _finish():
 		n += s.n
 	print("FISH closest_m rov=%.3f terrain=%.3f seabed=%.3f surface=%.3f tether=%.3f coral=%s" % [closest.rov, closest.terrain,
 			closest.seabed, closest.surface, closest.tether, "%.3f" % closest.coral if closest.coral < INF else "none"])
-	print("FISH not_drawn_fish_steps=%d forced_steps=%d steps=%d fish_frames_checked=%d min_fish_separation_m=%.3f" % [
-			fish.hidden_steps, fish.forced_steps, fish.total_steps, fish_frames, min_sep])
+	print("FISH not_drawn_fish_steps=%d fading_fish_steps=%d darted_fish_steps=%d cut_fish_steps=%d forced_steps=%d steps=%d fish_frames_checked=%d min_fish_separation_m=%.3f" % [
+			fish.hidden_steps, fish.faded_steps, fish.dart_steps, fish.cut_steps, fish.forced_steps, fish.total_steps, fish_frames, min_sep])
 	for si in fish.schools.size():
 		var s = fish.schools[si]
 		var c: Array = coherence[si]
